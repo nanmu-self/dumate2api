@@ -2034,6 +2034,16 @@ async function handleOpenAIChat(req, res) {
   // 否则预算取的是默认值而不是客户端要的值。
   normalizeTokenFields(reqBody);
 
+  // role 归一：上游（百度搭子等）不认 OpenAI 的 `developer` role，透传会直接
+  // 400 `unknown role developer. invalid messages`。主聊天路径原先原样透传，
+  // 漏了这一步——traework/workbuddy/responses 通道都已各自做过 developer→system。
+  // 在 mapModel / 预算之前做，保证后续所有分支拿到的都是干净 role。
+  if (Array.isArray(reqBody.messages)) {
+    for (const m of reqBody.messages) {
+      if (m && typeof m === 'object' && m.role === 'developer') m.role = 'system';
+    }
+  }
+
   const info = reqlog.describeRequest(reqBody);
   req._logPath = '/v1/chat/completions';
 
