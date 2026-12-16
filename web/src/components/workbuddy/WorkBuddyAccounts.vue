@@ -74,7 +74,7 @@
     <a-alert v-if="oauthUrl" type="warning" show-icon class="mb-3" message="授权页被浏览器拦截">
       <template #description>
         <a :href="oauthUrl" target="_blank" rel="noopener">点此手动打开授权页 →</a>
-        <span class="text-xs text-slate-400 ml-2">完成登录后点「浏览器登录」重新发起即可自动导入。</span>
+        <span class="text-xs text-slate-400 ml-2">点开后完成登录即可，本页正在自动检测（无需再点一次）。</span>
       </template>
     </a-alert>
 
@@ -1608,19 +1608,24 @@ async function startOauthLogin() {
       message.error(data.error || '生成授权链接失败')
       return
     }
-    // window.open 被弹窗拦截器挡掉时返回 null——不检查就会提示「已打开」
-    // 然后让用户空等 10 分钟，属于假成功反馈
-    const win = window.open(data.authUrl, '_blank', 'noopener')
-    if (!win) {
-      oauthUrl.value = data.authUrl
-      message.warning('授权页被浏览器拦截，请点下面的链接手动打开')
-      return
-    }
-    oauthUrl.value = ''
+    // 两条纪律（2026-12-16 实测，别改回去）：
+    //
+    // 1. **`features` 里不能带 `noopener`**。带它时 window.open 按规范
+    //    恒返回 null（Chrome/Edge/Firefox 一致），于是「打开成功」与「被
+    //    拦截」长得一模一样。原实现据此 `return`，授权页明明已经打开、
+    //    用户在里面登录成功了，2 秒轮询却没启动 —— 表现为「浏览器登录
+    //    成功但没有添加账号」，而且没有任何报错（要断隔离 opener 就手动
+    //    写 `win.opener = null`，不用 features 参数）。
+    // 2. **无论弹窗开没开都要起轮询**。下面是「点链接手动打开」的退路，
+    //    state 有 10 分钟窗口——早退等于让这条退路彻底失效。
+    const win = window.open(data.authUrl, '_blank')
+    if (win) { try { win.opener = null } catch (e) { /* 跨域写不了也不影响 */ } }
+    oauthUrl.value = win ? '' : data.authUrl
+    if (!win) message.warning('浏览器可能拦截了弹窗，请点下面的链接手动打开（授权完成后会自动导入）')
     oauthState = data.state
     oauthRegion = region
     oauthPolling.value = true
-    message.info('已打开浏览器授权页；完成登录后会自动导入账号')
+    if (win) message.info('已打开浏览器授权页；完成登录后会自动导入账号')
     const deadline = Date.now() + 10 * 60 * 1000
     oauthTimer = setInterval(async () => {
       if (Date.now() > deadline) { stopOauth('登录窗口已超时，请重新发起'); return }
