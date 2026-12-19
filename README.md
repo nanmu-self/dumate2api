@@ -253,7 +253,7 @@ env_key = "DUMATE_API_KEY"      # Codex 从该环境变量取 key（填管理端
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `DUMATE2API_PORT` / `_HOST` | `9080` / `127.0.0.1` | 网关监听（容器镜像内已绑 `0.0.0.0`） |
+| `DUMATE2API_PORT` / `_HOST` | `9080` / `127.0.0.1` | 网关监听（容器镜像内已绑 `0.0.0.0`；`start.bat` / `start-dev.bat` / `restart.bat` / 托盘启动器也都绑 `0.0.0.0`，可局域网访问） |
 | `DUMATE2API_KEY` | 未设 | env 兜底 API key（命中即放行）；正式签发与管理在管理端「API Key」页。**鉴权强制开启**，无 key 的模型请求一律 401，`DUMATE_REQUIRE_KEY` 已废除 |
 | `DUMATE_DUMATE_SOURCE` | `web` | 搭子凭证来源。默认 `web` = 只用网页凭证，不需要客户端；`auto`（别名 `desktop`）= 桌面优先、不可用回落网页池 |
 | `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_GATEWAY_PORT` | `9081` / `9080` | 管理端监听 / 管理端读哪个网关（默认即对；并行多实例时才需错开） |

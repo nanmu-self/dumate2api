@@ -72,6 +72,30 @@ const portProbe = require('./port-probe');
 
 const PROXY_PORT = parseInt(process.env.DUMATE2API_PORT || '9080', 10);
 const PROXY_HOST = process.env.DUMATE2API_HOST || '127.0.0.1';
+
+// 启动横幅要打的「可访问地址」：绑 0.0.0.0（或 ::）时回环地址不再是唯一入口，
+// 只打 127.0.0.1 会让人以为「局域网连不上就是没开放」——反过来也一样，
+// 绑回环却打局域网 IP 会让人白查一圈。所以按实际监听地址决定，
+// 通配绑定额外列出本机各网卡的 IPv4（仅用于展示，不参与监听/判定）。
+function displayBaseUrls() {
+  const wildcard = (PROXY_HOST === '0.0.0.0' || PROXY_HOST === '::' || PROXY_HOST === '');
+  const loopback = `http://127.0.0.1:${PROXY_PORT}`;
+  if (!wildcard) {
+    if (PROXY_HOST === '127.0.0.1' || PROXY_HOST === 'localhost') return [loopback];
+    return [`http://${PROXY_HOST}:${PROXY_PORT}`, loopback];
+  }
+  // 通配绑定：先列本机各网卡的 IPv4（那才是「其它机器能用」的地址，也是
+  // 排障时最容易被忘掉的一件），回环地址作为最后一个附项。
+  const lan = [];
+  try {
+    for (const list of Object.values(require('os').networkInterfaces() || {})) {
+      for (const ni of list || []) {
+        if (ni.family === 'IPv4' && !ni.internal) lan.push(`http://${ni.address}:${PROXY_PORT}`);
+      }
+    }
+  } catch (e) { /* 取不到网卡就只打回环地址 */ }
+  return lan.length ? [...lan, loopback] : [loopback];
+}
 // 审计修复（P0-1）：DUMATE2API_KEY 此前定义后从未被使用——管理员设了这个
 // 变量也不会有任何强制，是个配置陷阱。现在它与登记 key 体系并联：命中该
 // env 密钥（或任一登记 key）才放行。
@@ -3472,7 +3496,9 @@ async function start() {
 
 
   server.listen(PROXY_PORT, PROXY_HOST, () => {
-    log(`✓ dumate2api listening on http://${PROXY_HOST}:${PROXY_PORT}`);
+    const wildcard = (PROXY_HOST === '0.0.0.0' || PROXY_HOST === '::');
+    log(`✓ dumate2api listening on http://${PROXY_HOST}:${PROXY_PORT}` +
+      (wildcard ? '（已绑定全部网卡：局域网其它机器可直接访问）' : '（仅本机回环：局域网访问需设 DUMATE2API_HOST=0.0.0.0）'));
     // 同步代码卡住时打日志，把「静默假死」变成可排查的痕迹（见函数注释）
     startLagMonitor();
     // 鉴权态势（2026-11-01 起强制）：没有「不鉴权」形态。原「未开鉴权且
@@ -3500,14 +3526,17 @@ async function start() {
     }
     log('');
     log('Endpoints:');
-    log('  OpenAI:    http://127.0.0.1:' + PROXY_PORT + '/v1/chat/completions');
-    log('  Models:    http://127.0.0.1:' + PROXY_PORT + '/v1/models');
-    log('  Anthropic: http://127.0.0.1:' + PROXY_PORT + '/v1/messages');
-    log('  Health:    http://127.0.0.1:' + PROXY_PORT + '/health');
+    const baseUrls = displayBaseUrls();
+    const baseUrl = baseUrls[0];
+    log('  OpenAI:    ' + baseUrl + '/v1/chat/completions');
+    log('  Models:    ' + baseUrl + '/v1/models');
+    log('  Anthropic: ' + baseUrl + '/v1/messages');
+    log('  Health:    ' + baseUrl + '/health');
+    if (baseUrls.length > 1) log('  （同一端口也可经这些地址访问：' + baseUrls.slice(1).join(' ') + '）');
     log('');
     log('cc-switch configuration:');
-    log('  Claude Code: Base URL = http://127.0.0.1:' + PROXY_PORT + ', API Key = <管理端登记的 key 或 DUMATE2API_KEY>');
-    log('  Codex:       Base URL = http://127.0.0.1:' + PROXY_PORT + '/v1, API Key = <管理端登记的 key 或 DUMATE2API_KEY>');
+    log('  Claude Code: Base URL = ' + baseUrl + ', API Key = <管理端登记的 key 或 DUMATE2API_KEY>');
+    log('  Codex:       Base URL = ' + baseUrl + '/v1, API Key = <管理端登记的 key 或 DUMATE2API_KEY>');
   });
 }
 

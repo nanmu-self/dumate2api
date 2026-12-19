@@ -202,6 +202,8 @@ function Start-Services {
         # 鉴权已强制开启且无需任何 env（DUMATE_REQUIRE_KEY 已废除）
         $gw = Start-NodeHidden 'src\server.js' @{
             DUMATE2API_PORT = $script:GatewayPort
+            # 绑 0.0.0.0 = 允许局域网其它机器访问（默认 127.0.0.1 仅本机，与 start.bat 对齐）
+            DUMATE2API_HOST = '0.0.0.0'
         } $script:LogGateway
         if ($gw) { $script:Procs += $gw }
 

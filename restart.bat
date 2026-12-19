@@ -6,6 +6,10 @@ cd /d "%~dp0"
 
 call "%~dp0stop.bat" nopause
 
+rem Bind all interfaces so other machines on the LAN can reach the gateway
+rem (same as start.bat / start-dev.bat / the tray launcher).
+set DUMATE2API_HOST=0.0.0.0
+
 echo.
 echo Starting proxy in a new window...
 start "dumate2api" cmd /k "cd /d "%~dp0" && node src/server.js"

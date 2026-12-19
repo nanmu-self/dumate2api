@@ -56,6 +56,9 @@ echo ================================================
 echo.
 
 set DUMATE2API_PORT=9080
+rem Bind all interfaces so other machines on the LAN can reach the gateway.
+rem Default is 127.0.0.1 (local only). Same as start.bat.
+set DUMATE2API_HOST=0.0.0.0
 rem Enforce registered API keys (keys.json). Remove this line to allow keyless access.
 set DUMATE_REQUIRE_KEY=1
 node src\server.js

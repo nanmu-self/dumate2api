@@ -23,7 +23,7 @@
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `DUMATE2API_PORT` / `DUMATE2API_HOST` | `9080` / `127.0.0.1` | 网关监听 |
+| `DUMATE2API_PORT` / `DUMATE2API_HOST` | `9080` / `127.0.0.1` | 网关监听。**代码默认是回环**；`start.bat` / `start-dev.bat` / `restart.bat` / 托盘启动器都显式设 `DUMATE2API_HOST=0.0.0.0`（允许局域网访问）。手工 `node src/server.js` 不带它时只有本机可达——「局域网连不上」先查这个 |
 | `DUMATE_REQUIRE_KEY` | 已废除 | **鉴权已强制**（2026-11-01），无 key 的模型请求一律 401；设 `0` 不再改变行为，仅启动日志告警 |
 | `DUMATE_ADMIN_PORT` / `DUMATE_ADMIN_HOST` | `9081` / `127.0.0.1` | 管理端监听 |
 | `DUMATE_ADMIN_DATA` | `<repo>/data` | 覆盖数据目录（管理端与网关必须一致） |
