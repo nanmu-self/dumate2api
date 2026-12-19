@@ -82,7 +82,7 @@ function log(...args) {
 // textContent 渲染）。这里补最后一块：**安全响应头**。
 //
 // CSP 的取舍（实测调出来的，别「收紧」）：
-//   script-src 'self' 'sha256-gvo7…'  Vite 的 chunk 全是同源文件；但 index.html
+//   script-src 'self' 'sha256-/vOI…'  Vite 的 chunk 全是同源文件；但 index.html
 //                                 的 head 里有一个**防白闪主题判定内联脚本**
 //                                 （首帧同步执行，不能外链）。P2-21 加固时漏算
 //                                 了它——CSP 拦截后脚本从未执行，深色用户每次
@@ -99,7 +99,7 @@ function log(...args) {
 //   object-src 'none'; base-uri 'none'  收窄插件与 <base> 注入面
 // 管理端只绑 127.0.0.1，CSP 是纵深防御而不是唯一防线——但「公网化之前
 // 必须做」的就是这一块，现在补齐后公网化只剩改监听地址一件事。
-const THEME_SCRIPT_HASH = 'sha256-gvo7ZKLQWWMvSrWrCbJGRqP0hvg7pmArJf1p048VL9E=';
+const THEME_SCRIPT_HASH = 'sha256-/vOIPoXsPk+a7BYoSDhn2iwevBUcAZXsvD6vhbxHcDY=';
 const CSP_HTML = [
   "default-src 'self'",
   `script-src 'self' '${THEME_SCRIPT_HASH}'`,
