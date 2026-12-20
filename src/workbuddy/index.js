@@ -430,6 +430,37 @@ function noRegionAccountError(region) {
   return e;
 }
 
+/** 选不到候选时的错误（2026-12-20 修）。
+ *
+ * **「一个号都没选上」与「根本没有号」是两件事**，处置完全不同：前者去管理端看池状态/
+ * 等到点，后者才需要加账号。原先循环里 `pickCandidate` 返回 null 就 break，`lastErr` 仍是
+ * null，末尾的 `lastErr || noRegionAccountError(...)` 于是把「全部在冷却」说成
+ * 「没有可用的国际账号」——实测（2026-12-20，国际版单号）上游回 429/14017「试用未激活」，
+ * 账号被判 10 分钟软冷却，随后三条请求都在 1ms 内失败并报「没有可用的国际账号」，
+ * 而 `status()` 明明报 accounts=1、intlAccounts=1。照这句话去加账号只会白忙。
+ *
+ * 归因与 Qoder 的 `noAccountError` 同一套判据（`channelPool.availability`）：
+ * 软冷却（上游让我们等）→ 429 + retryAfterMs，客户端会退避重试；
+ * 禁用/熔断/在途满（要人介入）→ 503。
+ */
+function noCandidateError(usable, model, region) {
+  const list = usable || [];
+  if (!list.length) return noRegionAccountError(region);
+  let av = null;
+  try { av = channelPool.availability(CHANNEL, list, { model }); } catch (e) { av = null; }
+  if (av && av.softOnly && av.nextInMs > 0) {
+    const secs = Math.max(1, Math.ceil(av.nextInMs / 1000));
+    const e = new Error(`WorkBuddy 上游限流冷却中：${list.length} 个候选账号都在退避，最晚约 ${secs}s 后可重试（冷却来自上游 429，不是缺账号——账号健康时到点自动恢复）`);
+    e.statusCode = 429;
+    e.retryAfterMs = av.nextInMs;
+    return e;
+  }
+  const extra = av && av.busy ? '（部分账号在途并发已满）' : '';
+  const e = new Error(`WorkBuddy 没有可调度的账号：${list.length} 个候选全部处于冷却/禁用/在途满${extra}，到管理端账号页看池状态（账号可能存在，只是本轮不可选）`);
+  e.statusCode = 503;
+  return e;
+}
+
 /** token 余量不足就先换票（失败抛错由调用方喂池） */
 async function ensureFresh(a) {
   if (!authStore.needsRefresh(a)) return a;
@@ -884,7 +915,7 @@ async function send(payload, onChunk, opts = {}) {
   if (lastErr && lastErr.zeroOutput) {
     lastErr.message = `WorkBuddy 上游空输出（finish_reason=length，正文/思考/工具全空）已连续出现 ${Math.max(zeroOutCount, 1)} 次（含换号重发，全部账号都这样）——通常是上游侧临时故障或该模型当前异常：可稍后重试、换一个模型，或到管理端通道页看上游健康`;
   }
-  throw lastErr || noRegionAccountError(opts.region);
+  throw lastErr || noCandidateError(usable, model, opts.region);
 }
 
 /** 一次完整对话：出站 body 规范化 → 流式透传 / 非流式聚合
