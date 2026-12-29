@@ -6,7 +6,7 @@
       </template>
     </PageHeader>
 
-    <ErrorBanner :message="loadErr" cls="mb-1" />
+    <ErrorBanner :message="loadErr" />
 
     <a-alert
       :type="data?.require_key ? 'success' : data?.require_key === false ? 'warning' : 'info'"
@@ -64,6 +64,8 @@
           <span class="hint-text ml-2">近 {{ data?.days ?? 30 }} 天用量</span>
           <a-tag v-if="isQw" color="cyan" class="ml-2">千问办公</a-tag>
           <a-tag v-else-if="isTw" color="purple" class="ml-2">TRAE Work</a-tag>
+          <a-tag v-else-if="isQd" color="geekblue" class="ml-2">Qoder</a-tag>
+          <a-tag v-else-if="isWb" color="magenta" class="ml-2">WorkBuddy</a-tag>
         </div>
         <a-space v-if="isAdmin">
           <a-button size="small" @click="ccDlg?.openDialog()">配置到 cc-switch</a-button>
@@ -83,7 +85,7 @@
       <a-alert type="info" show-icon class="mb-3">
         <template #message>显示全部 Key（跨通道）</template>
         <template #description>
-          网关按**模型名前缀**分流（<code>qwen/</code> → 千问办公、
+          网关按<b>模型名前缀</b>分流（<code>qwen/</code> → 千问办公、
           <code>traework/</code> → TRAE Work，无前缀 → 搭子），而不是按 key 分流。
           所以这里的 key 只要能调对应前缀的模型就可用。
           若把 key 的「通道绑定」设为「仅{{ channelLabel(channelStore.current) }}」，
@@ -219,28 +221,29 @@
       <a-form ref="keyFormRef" :model="form" layout="vertical">
         <a-form-item label="名称" name="name" required
           :rules="[{ required: true, message: '请填名称' }]">
-          <a-input v-model:value="form.name" placeholder="例如 生产环境" />
+          <a-input v-model:value="form.name" aria-label="名称" placeholder="例如 生产环境" />
         </a-form-item>
         <a-form-item label="IP 白名单">
           <a-textarea
             v-model:value="form.ipText"
+            aria-label="IP 白名单"
             :rows="3"
             placeholder="每行一条，如 127.0.0.1 或 10.0.0.0/8；留空表示不限制"
           />
           <div class="text-xs text-slate-500 mt-1">
-            写错一条会让这把 key 拒绝**所有**来源（匹配不上任何 IP），保存前会校验
+            写错一条会让这把 key 拒绝<b>所有</b>来源（匹配不上任何 IP），保存前会校验
           </div>
           <a-alert v-if="ipError" type="error" :message="ipError" show-icon class="mt-2" />
         </a-form-item>
         <a-form-item label="通道绑定">
-          <a-select v-model:value="form.channel" style="width: 100%" :options="channelOptions" />
+          <a-select v-model:value="form.channel" aria-label="通道绑定" style="width: 100%" :options="channelOptions" />
           <div class="text-xs text-slate-500 mt-1">
             留空 = 不限通道（网关按模型名前缀分流）。选「仅千问办公」后，
             这把 key 只能调 <code>qwen/*</code> 模型，调搭子模型会被 403 拒绝。
           </div>
         </a-form-item>
         <a-form-item label="区域绑定">
-          <a-select v-model:value="form.region" style="width: 100%" :options="regionOptions" />
+          <a-select v-model:value="form.region" aria-label="区域绑定" style="width: 100%" :options="regionOptions" />
           <div class="text-xs text-slate-500 mt-1">
             留空 = 不限区域。「国内/国际」只对 Qoder 与 TRAE 有区分度（按账号池
             过滤）；搭子与千问是纯国内产品，国际 key 打它们会被 403 拒绝。
@@ -251,6 +254,7 @@
         <a-form-item label="模型白名单">
           <a-select
             v-model:value="form.models"
+            aria-label="模型白名单"
             mode="tags"
             style="width: 100%"
             placeholder="留空表示不限制；填写后仅允许这些模型名"
@@ -266,6 +270,7 @@
         >
           <a-select
             v-model:value="form.accounts"
+            aria-label="账号白名单"
             mode="tags"
             style="width: 100%"
             placeholder="留空表示不限制；如 1, workbuddy:2"
@@ -277,6 +282,7 @@
         >
           <a-select
             v-model:value="form.parentId"
+            aria-label="父 Key"
             :options="parentOptions"
             allow-clear
             placeholder="留空 = 独立 Key"
@@ -285,13 +291,14 @@
         <a-form-item label="有效期">
           <a-date-picker
             v-model:value="form.expiresAt"
+            aria-label="有效期"
             show-time
             style="width: 100%"
             placeholder="留空表示不过期"
           />
         </a-form-item>
         <a-form-item label="备注">
-          <a-input v-model:value="form.note" placeholder="可选" />
+          <a-input v-model:value="form.note" aria-label="备注" placeholder="可选" />
         </a-form-item>
         <a-form-item label="每日配额" extra="0 = 不限。超限后该 key 的请求一律 429（客户端自动退避），本地零点重置。适合把 key 发给别人时设上限。">
           <a-space wrap>
@@ -492,11 +499,15 @@ const dateText = fmtTime
 function stateText(k: ApiKey) {
   if (!k.enabled) return '已停用'
   if (k.expires_at && Date.now() > k.expires_at) return '已过期'
+  // 父 Key 被吊销时网关一律拒绝，子 Key 自身的 enabled 仍是 true——
+  // 只显示「启用中」会让用户以为请求失败是别的原因
+  if (k.parent_revoked) return '父 Key 已吊销'
   return '启用中'
 }
 function stateColor(k: ApiKey) {
   if (!k.enabled) return 'default'
   if (k.expires_at && Date.now() > k.expires_at) return 'red'
+  if (k.parent_revoked) return 'red'
   return 'green'
 }
 
@@ -534,7 +545,7 @@ async function load() {
     loadErr.value = ''
   } catch (e: any) {
     // 失败保留旧列表；横幅说明原因，避免空表被读成「还没有 key」
-    loadErr.value = e?.response?.data?.error || e?.message || '读取 API Key 失败'
+    loadErr.value = errText(e, '读取 API Key 失败')
   } finally {
     loading.value = false
   }
@@ -576,6 +587,9 @@ function openEdit(k: ApiKey) {
   form.models = [...k.model_allowlist]
   form.accounts = [...(k.account_allowlist || [])]
   form.channel = (k.channel || '') as '' | 'dumate' | 'qwenwork' | 'traework' | 'qoder' | 'workbuddy'
+  // 区域绑定必须回填：form 是新建/编辑共用的同一份 reactive，漏了它会让
+  // 「编辑」显示默认「不限区域」，保存时把 key 的区域限制静默清空。
+  form.region = (k.region || '') as '' | 'cn' | 'intl'
   form.expiresAt = k.expires_at ? dayjs(k.expires_at) : null
   form.note = k.note || ''
   form.quotaRequests = k.daily_limit?.requests || 0
@@ -586,17 +600,19 @@ function openEdit(k: ApiKey) {
 }
 
 async function save() {
+  if (!isAdmin.value) return
   if (saving.value) return
+  // saving 必须在 validate 之前置位：validate 是异步往返，期间确定按钮
+  // 仍可点、save 可重入——新建路径会发出两次 POST /keys，签发两把 key。
+  saving.value = true
   ipError.value = ''
   // 表单就地校验：名称为空不该先发请求再回一句通用错误
   try {
     await keyFormRef.value?.validate()
   } catch {
+    saving.value = false
     return
   }
-  // saving 从校验往返前就置位：IP 白名单校验也是一次请求，
-  // 期间确认按钮仍可点会重复发校验 + 重复保存
-  saving.value = true
   try {
     const items = ipList.value
     if (items.length) {
@@ -637,13 +653,14 @@ async function save() {
     modalOpen.value = false
     await load()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '保存失败')
+    message.error(errText(e, '保存失败'))
   } finally {
     saving.value = false
   }
 }
 
 async function toggle(k: ApiKey, v: boolean) {
+  if (!isAdmin.value) return
   if (keyBusy.value[k.id]) return
   keyBusy.value[k.id] = true
   try {
@@ -652,7 +669,7 @@ async function toggle(k: ApiKey, v: boolean) {
     await load()
   } catch (e: any) {
     // 失败要让开关回滚到真实状态（load 会拿服务端数据覆盖），并说明原因
-    message.error(e?.response?.data?.error || '切换失败')
+    message.error(errText(e, '切换失败'))
     await load()
   } finally {
     keyBusy.value[k.id] = false
@@ -660,6 +677,7 @@ async function toggle(k: ApiKey, v: boolean) {
 }
 
 async function remove(k: ApiKey) {
+  if (!isAdmin.value) return
   if (keyBusy.value[k.id]) return
   keyBusy.value[k.id] = true
   try {
@@ -667,7 +685,7 @@ async function remove(k: ApiKey) {
     message.success('已删除')
     await load()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '删除失败')
+    message.error(errText(e, '删除失败'))
   } finally {
     keyBusy.value[k.id] = false
   }

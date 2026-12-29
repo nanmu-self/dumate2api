@@ -23,7 +23,7 @@
       </template>
     </a-alert>
 
-    <a-alert v-if="err" type="warning" show-icon class="mb-3" :message="err" />
+    <a-alert v-if="err" type="warning" show-icon :message="err" />
 
     <!-- ========= 规则列表 ========= -->
     <a-card :bordered="false" title="规则">
@@ -44,7 +44,9 @@
             </a-tag>
           </template>
           <template v-else-if="column.key === 'models'">
-            <a-tag v-for="m in record.models" :key="m" class="mono" style="margin: 1px">{{ m }}</a-tag>
+            <span v-for="m in record.models" :key="m" class="inline-block max-w-full truncate align-middle" style="margin: 1px" :title="m">
+              <a-tag class="mono max-w-full">{{ m }}</a-tag>
+            </span>
           </template>
           <template v-else-if="column.key === 'counts'">
             <span class="num">{{ counts[record.id] || 0 }}</span> 个账号
@@ -54,16 +56,16 @@
           </template>
           <template v-else-if="column.key === 'action'">
             <a-space :size="4">
-              <a-button size="small" class="ghost-btn" @click="openEdit(record)">编辑</a-button>
-              <a-button size="small" class="ghost-btn" @click="openApply(record)">应用到账号</a-button>
-              <a-popconfirm title="删除规则会从所有账号上摘掉引用，确定？" @confirm="removeRule(record)">
+              <a-button v-if="isAdmin" size="small" class="ghost-btn" @click="openEdit(record)">编辑</a-button>
+              <a-button v-if="isAdmin" size="small" class="ghost-btn" @click="openApply(record)">应用到账号</a-button>
+              <a-popconfirm v-if="isAdmin" title="删除规则会从所有账号上摘掉引用，确定？" @confirm="removeRule(record)">
                 <a-button size="small" danger class="ghost-btn">删除</a-button>
               </a-popconfirm>
             </a-space>
           </template>
         </template>
       </a-table>
-      <div v-if="!loading && !rules.length" class="text-xs text-slate-400 mt-2">
+      <div v-if="!loading && !err && !rules.length" class="text-xs text-slate-400 mt-2">
         还没有任何规则。新建一条 → 编辑模型清单 → 「应用到账号」或到下面的账号表里逐个挂载。
       </div>
     </a-card>
@@ -80,6 +82,7 @@
         row-key="id"
         :size="tableSize()"
         :pagination="false"
+        :sticky="{ offsetHeader: 58 }"
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'account'">
@@ -90,17 +93,20 @@
           </template>
           <template v-else-if="column.key === 'rules'">
             <template v-if="ruleIdsOf(record.id).length">
-              <a-tag
+              <span
                 v-for="r in ruleNamesOf(record.id)"
                 :key="r.id"
-                :color="r.mode === 'deny' ? 'red' : 'green'"
+                class="inline-block max-w-full truncate align-middle"
                 style="margin: 1px"
-              >{{ r.name }}</a-tag>
+                :title="r.name"
+              >
+                <a-tag :color="r.mode === 'deny' ? 'red' : 'green'" class="max-w-full">{{ r.name }}</a-tag>
+              </span>
             </template>
             <span v-else class="text-xs text-slate-400">未挂规则（不受模型限制）</span>
           </template>
           <template v-else-if="column.key === 'action'">
-            <a-button size="small" class="ghost-btn" @click="openAssign(record)">配置</a-button>
+            <a-button v-if="isAdmin" size="small" class="ghost-btn" @click="openAssign(record)">配置</a-button>
           </template>
         </template>
       </a-table>
@@ -119,11 +125,11 @@
       <div class="space-y-3" style="max-width: 520px">
         <label class="field-line block">
           <span class="text-xs text-slate-400">规则名（≤40 字）</span>
-          <a-input v-model:value="form.name" placeholder="如：贵模型白名单" :maxlength="40" />
+          <a-input v-model:value="form.name" aria-label="规则名" placeholder="如：贵模型白名单" :maxlength="40" />
         </label>
         <div class="field-line">
           <span class="text-xs text-slate-400">模式</span>
-          <a-radio-group v-model:value="form.mode">
+          <a-radio-group v-model:value="form.mode" aria-label="模式">
             <a-radio value="deny">deny 黑名单（名单内的模型不可用）</a-radio>
             <a-radio value="allow">allow 白名单（只有名单内的可用）</a-radio>
           </a-radio-group>
@@ -134,6 +140,7 @@
           </span>
           <a-select
             v-model:value="form.models"
+            aria-label="模型清单"
             mode="tags"
             style="width: 100%"
             :options="modelOptions"
@@ -146,7 +153,7 @@
         </label>
         <label class="field-line block">
           <span class="text-xs text-slate-400">备注（可选）</span>
-          <a-input v-model:value="form.note" placeholder="为什么建这条规则" />
+          <a-input v-model:value="form.note" aria-label="备注" placeholder="为什么建这条规则" />
         </label>
       </div>
     </a-modal>
@@ -166,6 +173,7 @@
       </div>
       <a-select
         v-model:value="assignIds"
+        aria-label="挂载到该账号的规则"
         mode="multiple"
         style="width: 100%"
         :options="ruleOptions"
@@ -221,6 +229,7 @@ import { regionStore } from '@/stores/region'
 import { workbuddyApi, type WorkBuddyAccount, type WorkBuddyModelRule } from '@/api/workbuddy'
 import { type WorkBuddyModel } from '@/api/workbuddy'
 import { fmtTime } from '@/utils/format'
+import { errText } from '@/utils/errText'
 
 const loading = ref(false)
 const err = ref('')
@@ -307,7 +316,7 @@ async function loadAll() {
     catalog.value = [...(cn.data.models || []), ...(gl.data.models || [])]
   } catch (e: any) {
     if (seq !== loadSeq) return
-    err.value = e?.response?.data?.error || e?.message || '加载失败'
+    err.value = errText(e, '加载失败')
   } finally {
     if (seq === loadSeq) loading.value = false
   }
@@ -324,6 +333,7 @@ const form = reactive<{ id?: string; name: string; mode: 'deny' | 'allow'; model
 })
 
 function openCreate() {
+  if (!isAdmin.value) return
   editing.value = null
   form.id = undefined
   form.name = ''
@@ -334,6 +344,7 @@ function openCreate() {
 }
 
 function openEdit(r: WorkBuddyModelRule) {
+  if (!isAdmin.value) return
   editing.value = r
   form.id = r.id
   form.name = r.name
@@ -344,6 +355,8 @@ function openEdit(r: WorkBuddyModelRule) {
 }
 
 async function saveRule() {
+  if (!isAdmin.value) return
+  if (saving.value) return
   if (!form.name.trim()) {
     message.error('规则名不能为空')
     return
@@ -365,19 +378,20 @@ async function saveRule() {
     editOpen.value = false
     await loadAll()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '保存失败')
+    message.error(errText(e, '保存失败'))
   } finally {
     saving.value = false
   }
 }
 
 async function removeRule(r: WorkBuddyModelRule) {
+  if (!isAdmin.value) return
   try {
     await workbuddyApi.deleteModelRule(r.id)
     message.success('已删除（引用已从账号上摘掉）')
     await loadAll()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '删除失败')
+    message.error(errText(e, '删除失败'))
   }
 }
 
@@ -387,12 +401,15 @@ const assignTarget = ref<WorkBuddyAccount | null>(null)
 const assignIds = ref<string[]>([])
 
 function openAssign(a: WorkBuddyAccount) {
+  if (!isAdmin.value) return
   assignTarget.value = a
   assignIds.value = [...ruleIdsOf(a.id)]
   assignOpen.value = true
 }
 
 async function saveAssign() {
+  if (!isAdmin.value) return
+  if (saving.value) return
   if (!assignTarget.value) return
   saving.value = true
   try {
@@ -401,7 +418,7 @@ async function saveAssign() {
     assignOpen.value = false
     await loadAll()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '保存失败')
+    message.error(errText(e, '保存失败'))
   } finally {
     saving.value = false
   }
@@ -413,15 +430,22 @@ const applyTarget = ref<WorkBuddyModelRule | null>(null)
 const applyIds = ref<number[]>([])
 
 function openApply(r: WorkBuddyModelRule) {
+  if (!isAdmin.value) return
   applyTarget.value = r
-  // 预勾当前挂着这条的账号，改起来是「在现状基础上增删」
+  // 预勾当前挂着这条的账号，改起来是「在现状基础上增删」。
+  // **只勾当前区域可见的账号**：assignments 是全区域的，而弹窗只渲染
+  // regionAccounts；把另一区域的 id 放进 value 会让 checkbox-group 持有
+  // 看不见的值，点「摘除」就把另一个区域的挂载静默删了。
+  const visible = new Set(regionAccounts.value.map((a) => String(a.id)))
   applyIds.value = Object.entries(assignments.value)
-    .filter(([, ids]) => ids.includes(r.id))
+    .filter(([accId, ids]) => ids.includes(r.id) && visible.has(String(accId)))
     .map(([accId]) => Number(accId))
   applyOpen.value = true
 }
 
 async function saveApply(assigned: boolean) {
+  if (!isAdmin.value) return
+  if (saving.value) return
   if (!applyTarget.value) return
   saving.value = true
   try {
@@ -430,14 +454,19 @@ async function saveApply(assigned: boolean) {
     applyOpen.value = false
     await loadAll()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '应用失败')
+    message.error(errText(e, '应用失败'))
   } finally {
     saving.value = false
   }
 }
 
 // 区域切换（顶栏）：账号挂载列表按当前区域收窄，不重拉会残留另一区域的账号
-watch(() => regionStore.current, () => { loadAll() })
+watch(() => regionStore.current, () => {
+  // 区域切换时关掉挂载弹窗：里面的勾选集合是上一区域的，继续保存会串区
+  applyOpen.value = false
+  assignOpen.value = false
+  loadAll()
+})
 onMounted(loadAll)
 </script>
 

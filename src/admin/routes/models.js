@@ -3,6 +3,7 @@ const http = require('http');
 const modelmap = require('../../modelmap');
 const discovery = require('../../discovery');
 const { sendJSON } = require('../router');
+const { safeDecode } = require('../qs');
 
 // 实测上游是否接受某个模型 ID。只发最小请求（1 token）：
 // 云端目录由 /gateway/apis/v1/models 提供，但「目录里有」不等于
@@ -185,24 +186,32 @@ const routes = [
         return sendJSON(res, 400, { error: '请求体必须是对象' });
       }
       const problems = [];
+      // 别名键的字符集（审计 2026-12-28，admin-verified #91）：模型名会进路由
+      // 与请求日志，允许空格/控制字符会让映射名无法被调用方准确表达，也污染日志。
+      const ALIAS_RE = /^[A-Za-z0-9._:-]{1,64}$/;
+      const nonEmptyStr = (x) => typeof x === 'string' && x.trim() !== '';
       if (body.aliases !== undefined) {
         if (typeof body.aliases !== 'object' || Array.isArray(body.aliases)) {
           problems.push('aliases 必须是对象');
         } else {
           for (const [k, v] of Object.entries(body.aliases)) {
-            if (!String(k).trim()) problems.push('别名不能为空');
-            if (!String(v || '').trim()) problems.push(`别名 ${k} 的目标为空`);
+            if (!ALIAS_RE.test(String(k))) problems.push(`别名 ${k} 含非法字符（只允许字母数字 . _ : -，≤64）`);
+            if (!nonEmptyStr(v)) problems.push(`别名 ${k} 的目标为空`);
           }
         }
       }
       if (body.exposed !== undefined) {
         if (!Array.isArray(body.exposed) || !body.exposed.length) {
           problems.push('exposed 至少保留一个模型');
+        } else if (!body.exposed.every(nonEmptyStr)) {
+          problems.push('exposed 的元素必须是非空字符串');
         }
       }
       if (body.upstream_models !== undefined) {
         if (!Array.isArray(body.upstream_models) || !body.upstream_models.length) {
           problems.push('upstream_models 至少保留一个模型');
+        } else if (!body.upstream_models.every(nonEmptyStr)) {
+          problems.push('upstream_models 的元素必须是非空字符串');
         }
       }
       if (body.cloud_aliases !== undefined) {
@@ -212,7 +221,13 @@ const routes = [
           // 严格校验目标：toCloudModel 的映射分支要求目标在 cloud_upstream 里
           // 才生效——指到清单外的名字等于映射静默失效（兜底回 model-text），
           // 配置错误要在保存时挡住，不能等回落 404 了才发现。
-          const cloudSet = new Set(modelmap.DEFAULT_CLOUD_UPSTREAM);
+          // 校验基准用**当前运行时**的 cloud_upstream（审计 2026-12-28，#92）：
+          // 同文件 save 可写 cloud_upstream，用内置 DEFAULT_CLOUD_UPSTREAM 会与
+          // 实际生效的清单不一致。请求体自带 cloud_upstream 时优先用它。
+          const cur = body.cloud_upstream && Array.isArray(body.cloud_upstream)
+            ? body.cloud_upstream
+            : modelmap.load().cloud_upstream;
+          const cloudSet = new Set(cur || modelmap.DEFAULT_CLOUD_UPSTREAM);
           for (const [k, v] of Object.entries(body.cloud_aliases)) {
             if (!String(k).trim()) problems.push('云端映射的本地名不能为空');
             if (!cloudSet.has(String(v || ''))) {
@@ -248,7 +263,7 @@ const routes = [
     method: 'GET',
     path: '/info',
     handler: async ({ res, req }) => {
-      const chRaw = decodeURIComponent((req.url.match(/[?&]channel=([^&]*)/) || [])[1] || '');
+      const chRaw = safeDecode((req.url.match(/[?&]channel=([^&]*)/) || [])[1] || '');
       const ch = require('../../channels').normalize(chRaw);
       const force = /[?&]refresh=1/.test(req.url || '');
       // all=1 看 TRAE 上游表全量（含 subagent / custom_model 占位 / summary）。
@@ -256,11 +271,11 @@ const routes = [
       const all = /[?&]all=1/.test(req.url || '');
       // 区域（2026-11-03 国际版）：qoder → cn|global；traework → cn|intl。
       // 只有 qoder/traework 有区域概念，其余通道忽略
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = ['cn', 'global', 'intl'].includes(regionRaw) ? regionRaw : '';
       // 账号级视图（2026-11-16 P0-1）：模型表里倍率/档位/max_mode 都按账号下发，
       // 传了 accountId 就取该账号那一份；不传是该区聚合视图（能力取宽、上限取窄）
-      const accountId = decodeURIComponent(((req.url.match(/[?&]accountId=([^&]*)/) || [])[1] || ''));
+      const accountId = safeDecode(((req.url.match(/[?&]accountId=([^&]*)/) || [])[1] || ''));
       try {
         if (ch) {
           const r = await require('../../model-info').rowsFor(ch, { force, all, region, accountId });
@@ -322,8 +337,8 @@ const routes = [
     method: 'GET',
     path: '/gateway-list',
     handler: async ({ res }) => {
-      // 同 system.js：默认看 9080（稳定版），开发实例用
-      // DUMATE_ADMIN_GATEWAY_PORT 指向 9082，避免读到稳定版的模型列表
+      // 同 system.js：默认看 9080（对外网关）。并行跑第二个实例时用
+      // DUMATE_ADMIN_GATEWAY_PORT 指过去，避免读到另一套实例的模型列表
       const port = parseInt(
         process.env.DUMATE_ADMIN_GATEWAY_PORT || process.env.DUMATE2API_PORT || '9080',
         10,

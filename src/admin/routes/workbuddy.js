@@ -12,10 +12,11 @@ const models = require('../../workbuddy/models');
 const billing = require('../../workbuddy/billing');
 const wb = require('../../workbuddy');
 const constants = require('../../workbuddy/constants');
+const { safeDecode } = require('../qs');
 
 /** 解析 ?region= 查询参数（intl 也认，归一成 global 术语） */
 function regionOf(url) {
-  const raw = decodeURIComponent(((url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+  const raw = safeDecode(((url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
   if (raw === 'intl') return 'global';
   if (raw === 'cn' || raw === 'global') return raw;
   return '';
@@ -31,7 +32,7 @@ function regionOf(url) {
 function uidsOf(url) {
   const m = url.match(/[?&]uids=([^&]*)/);
   if (!m) return null;
-  const raw = decodeURIComponent(m[1] || '');
+  const raw = safeDecode(m[1] || '');
   const ids = new Set();
   for (const part of raw.split(',')) {
     const n = Number(String(part).trim());
@@ -413,42 +414,49 @@ const routes = [
       const region = regionOf(req.url || '');
       const uids = uidsOf(req.url || '');
       const proxyAgent = require('../../proxy-agent');
-      const rows = [];
       const all = authStore.findUsable();
       const wanted = uids ? all.filter((a) => uids.has(Number(a.id))) : all;
-      for (const raw of wanted) {
-        const a = await authStore.ensureFresh(raw);
-        let agent = null;
-        try { agent = proxyAgent.getAgentFor(a); } catch (e) {
-          rows.push({ id: a.id, nickname: a.nickname || a.uid || `账号 ${a.id}`, region: a.region, error: `出站代理配置错误: ${e.message}` });
-          continue;
-        }
-        const st = await billing.checkinStatus(a.region, a).catch((e) => ({ ok: false, error: e.message }));
-        const q = await billing.fetchCredits(a.region, a).catch((e) => ({ ok: false, error: e.message }));
-        // 档位（hub #505）：计费摘要是唯一可信的档位来源。TTL 24h 内读档案
-        // 缓存、过期才打上游（每账号每天最多一次）；失败保留旧值。与签到/
-        // 额度同一处顺带刷新，不新开定时器。
-        const tier = await billing.maybeRefreshTier(a).catch(() => (a.tier || null));
-        rows.push({
-          id: a.id,
-          nickname: a.nickname || a.uid || `账号 ${a.id}`,
-          uid: a.uid || '',
-          region: a.region,
-          // 签到仅国内版：国际行标 unsupported，界面显示「不支持」而不是错误
-          checkedIn: st.ok ? st.todayCheckedIn : null,
-          unsupportedCheckin: !!st.unsupported,
-          dailyCredit: st.ok ? st.dailyCredit : null,
-          streakDays: st.ok ? st.streakDays : null,
-          tier: tier ? { paid: !!tier.paid, package: tier.package || '', at: tier.at || null } : null,
-          // 额度包：total 是各套餐剩余之和；明细给界面拆。
-          // totalPrecise 是精确合计（整数 remain 是 floor），FEFO 快照也用它
-          total: q.ok ? q.total : null,
-          totalPrecise: q.ok ? (q.totalPrecise != null ? q.totalPrecise : null) : null,
-          packages: q.ok ? q.packages : [],
-          lastCheckin: a.lastCheckin || null,
-          error: [st.ok ? '' : (st.unsupported ? '' : st.error), q.ok ? '' : q.error].filter(Boolean).join('；'),
+      // 并发闸 + 每条超时 + 整体 30s 截止 + 逐条兜底（审计 2026-12-28，
+      // #62/#66）：原先串行；ensureFresh 无 try/catch，单号失败整页中断。
+      const { mapLimit, deadline } = require('./bulk');
+      const dl = deadline(30000);
+      const errRow = (a, msg) => ({ id: a.id, nickname: a.nickname || a.uid || `账号 ${a.id}`, region: a.region, error: msg });
+      const rows = await mapLimit(wanted, 4, async (raw) => {
+        const r = await dl.bounded(async () => {
+          const a = await authStore.ensureFresh(raw);
+          let agent = null;
+          try { agent = proxyAgent.getAgentFor(a); } catch (e) {
+            return errRow(a, `出站代理配置错误: ${e.message}`);
+          }
+          const st = await billing.checkinStatus(a.region, a).catch((e) => ({ ok: false, error: e.message }));
+          const q = await billing.fetchCredits(a.region, a).catch((e) => ({ ok: false, error: e.message }));
+          // 档位（hub #505）：计费摘要是唯一可信的档位来源。TTL 24h 内读档案
+          // 缓存、过期才打上游（每账号每天最多一次）；失败保留旧值。与签到/
+          // 额度同一处顺带刷新，不新开定时器。
+          const tier = await billing.maybeRefreshTier(a).catch(() => (a.tier || null));
+          return {
+            id: a.id,
+            nickname: a.nickname || a.uid || `账号 ${a.id}`,
+            uid: a.uid || '',
+            region: a.region,
+            // 签到仅国内版：国际行标 unsupported，界面显示「不支持」而不是错误
+            checkedIn: st.ok ? st.todayCheckedIn : null,
+            unsupportedCheckin: !!st.unsupported,
+            dailyCredit: st.ok ? st.dailyCredit : null,
+            streakDays: st.ok ? st.streakDays : null,
+            tier: tier ? { paid: !!tier.paid, package: tier.package || '', at: tier.at || null } : null,
+            // 额度包：total 是各套餐剩余之和；明细给界面拆。
+            // totalPrecise 是精确合计（整数 remain 是 floor），FEFO 快照也用它
+            total: q.ok ? q.total : null,
+            totalPrecise: q.ok ? (q.totalPrecise != null ? q.totalPrecise : null) : null,
+            packages: q.ok ? q.packages : [],
+            lastCheckin: a.lastCheckin || null,
+            error: [st.ok ? '' : (st.unsupported ? '' : st.error), q.ok ? '' : q.error].filter(Boolean).join('；'),
+          };
         });
-      }
+        if (r.ok) return r.value;
+        return errRow(raw, r.timedOut ? '查询超时' : ((r.error && r.error.message) || '查询失败'));
+      });
 
       // FEFO 快照：到期取各套餐 CycleEndTime 的最早值，窗口内才进门（与读方
       // 同窗）；查询失败的账号进 keepIds 保留旧条目——「查不到」不是「没有
@@ -524,14 +532,20 @@ const routes = [
     handler: async ({ res, body }) => {
       const id = body && body.id;
       const group = body && body.group ? String(body.group).trim() : '';
+      // 批量签到按区域：国际版没有签到接口，国内视图的「一键签到」不能
+      // 把 intl 账号一起签（会把一串 unsupported 当失败报出来，或反过来）
+      const regionRaw = String((body && body.region) || '').toLowerCase();
+      const region = regionRaw === 'cn' || regionRaw === 'intl' ? regionRaw : '';
+      const { regionOfAccount } = require('../../account-region');
+      const inRegion = (a) => !region || regionOfAccount('workbuddy', a) === region;
       let list;
       if (id) {
         list = [authStore.get(id)].filter(Boolean);
       } else if (group) {
-        list = authStore.findUsable().filter((a) => (a.group || '') === group);
+        list = authStore.findUsable().filter((a) => (a.group || '') === group && inRegion(a));
         if (!list.length) return sendJSON(res, 200, { ok: false, error: `分组「${group}」下没有可用账号` });
       } else {
-        list = authStore.findUsable();
+        list = authStore.findUsable().filter(inRegion);
       }
       if (!list.length) return sendJSON(res, 200, { ok: false, error: '没有可用账号' });
       const out = [];
@@ -561,11 +575,19 @@ const routes = [
       const tasks = require('../../workbuddy/tasks');
       const { list, err, skippedEnterprise } = taskAccountsOf(body);
       if (err) return sendJSON(res, 200, { ok: false, error: err });
-      // 账号间并发、账号内互斥（runExclusive；同账号重复点击报 busy）
-      const results = await Promise.all(list.map((a) => tasks.runExclusive(a, async () => ({
-        id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
-        ...(await tasks.sweepTasks(constants.normalizeRegion(a.region), a)),
-      }))));
+      // 账号间并发（有上限）、账号内互斥（runExclusive；同账号重复点击报 busy）。
+      // 守卫审计 2026-12-28，#67：原先 Promise.all 全量并发、单号失败整批丢。
+      const { mapLimit } = require('./bulk');
+      const results = await mapLimit(list, 8, async (a) => {
+        try {
+          return await tasks.runExclusive(a, async () => ({
+            id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
+            ...(await tasks.sweepTasks(constants.normalizeRegion(a.region), a)),
+          }));
+        } catch (e) {
+          return { id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region), ok: false, error: e.message };
+        }
+      });
       try { require('../auth').audit('admin', 'workbuddy_tasks_sweep', (body && body.id) || 'all', results.map((r) => `#${r.id} 领${(r.claimed || []).length}/未验${(r.unverified || []).length}`).join(' ')); } catch (e) { /* 审计失败不影响结果 */ }
       return sendJSON(res, 200, { ok: results.some((r) => r.ok), skippedEnterprise: skippedEnterprise || 0, results });
     },
@@ -577,10 +599,17 @@ const routes = [
       const tasks = require('../../workbuddy/tasks');
       const { list, err, skippedEnterprise } = taskAccountsOf(body);
       if (err) return sendJSON(res, 200, { ok: false, error: err });
-      const results = await Promise.all(list.map((a) => tasks.runExclusive(a, async () => ({
-        id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
-        ...(await tasks.redeemUnlocked(constants.normalizeRegion(a.region), a)),
-      }))));
+      const { mapLimit } = require('./bulk');
+      const results = await mapLimit(list, 8, async (a) => {
+        try {
+          return await tasks.runExclusive(a, async () => ({
+            id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
+            ...(await tasks.redeemUnlocked(constants.normalizeRegion(a.region), a)),
+          }));
+        } catch (e) {
+          return { id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region), ok: false, error: e.message };
+        }
+      });
       try { require('../auth').audit('admin', 'workbuddy_tasks_redeem', (body && body.id) || 'all', results.map((r) => `#${r.id} 兑${(r.redeemed || []).length}`).join(' ')); } catch (e) { /* 审计失败不影响结果 */ }
       return sendJSON(res, 200, { ok: results.some((r) => r.ok), skippedEnterprise: skippedEnterprise || 0, results });
     },
@@ -592,10 +621,17 @@ const routes = [
       const tasks = require('../../workbuddy/tasks');
       const { list, err, skippedEnterprise } = taskAccountsOf(body);
       if (err) return sendJSON(res, 200, { ok: false, error: err });
-      const results = await Promise.all(list.map((a) => tasks.runExclusive(a, async () => ({
-        id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
-        ...(await tasks.makeupBrokenDay(constants.normalizeRegion(a.region), a)),
-      }))));
+      const { mapLimit } = require('./bulk');
+      const results = await mapLimit(list, 8, async (a) => {
+        try {
+          return await tasks.runExclusive(a, async () => ({
+            id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region),
+            ...(await tasks.makeupBrokenDay(constants.normalizeRegion(a.region), a)),
+          }));
+        } catch (e) {
+          return { id: a.id, nickname: a.nickname || a.uid || '', region: constants.normalizeRegion(a.region), ok: false, error: e.message };
+        }
+      });
       try { require('../auth').audit('admin', 'workbuddy_tasks_makeup', (body && body.id) || 'all', results.map((r) => `#${r.id} ${r.used || '未用卡'}`).join(' ')); } catch (e) { /* 审计失败不影响结果 */ }
       return sendJSON(res, 200, { ok: results.some((r) => r.ok), skippedEnterprise: skippedEnterprise || 0, results });
     },
@@ -634,7 +670,7 @@ const routes = [
       const rules = require('../../workbuddy/rules');
       // ?account_id= 附加单账号视图：挂的规则 + 对指定模型的判定结果（排查用）
       const accId = Number(((req.url.match(/[?&]account_id=(\d+)/) || [])[1]) || 0);
-      const model = decodeURIComponent(((req.url.match(/[?&]model=([^&]*)/) || [])[1]) || '').trim();
+      const model = safeDecode(((req.url.match(/[?&]model=([^&]*)/) || [])[1]) || '').trim();
       const out = {
         ok: true,
         rules: rules.listRules(),
@@ -764,8 +800,11 @@ const routes = [
       if (regionQ) list = list.filter((a) => constants.normalizeRegion(a.region) === regionQ);
       if (!list.length) return sendJSON(res, 200, { ok: false, error: '没有可扫描账号' });
       const executionEnabled = tasks.sweepEnabled();
-      // 扫描是只读的，账号间并发（每账号 1 个 GET，低频手动触发）
-      const results = await Promise.all(list.map((a) => growth.scanGrowthTasks(constants.normalizeRegion(a.region), a, { execution_enabled: executionEnabled })));
+      // 扫描是只读的，账号间并发（每账号 1 个 GET，低频手动触发）。
+      // 并发上限（审计 2026-12-28，#67）：账号多时不至于一次性打满上游。
+      const { mapLimit } = require('./bulk');
+      const results = await mapLimit(list, 8, (a) => growth.scanGrowthTasks(constants.normalizeRegion(a.region), a, { execution_enabled: executionEnabled })
+        .catch((e) => ({ scan_state: 'error', error: e.message })));
       return sendJSON(res, 200, {
         ok: results.some((r) => r.scan_state === 'ok' || r.scan_state === 'empty'),
         execution_enabled: executionEnabled,
@@ -948,7 +987,7 @@ const routes = [
     method: 'GET',
     path: '/billing-check',
     handler: async ({ req, res }) => {
-      const model = decodeURIComponent(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || ''))
+      const model = safeDecode(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || ''))
         .replace(/^workbuddy\//, '').trim();
       if (!model) return sendJSON(res, 400, { ok: false, error: '缺 model 参数（如 ?model=glm-5.3）' });
       // 输出规模：套餐积分是整数，Δ 的分辨率 = 1 ÷ (tokens/1000)。默认数到 400
@@ -989,19 +1028,24 @@ const routes = [
       // **优先精确余额**（totalPrecise，来自上游 "…Precise" 字段）：整数 remain
       // 是 floor，会把小请求的扣费吞成 0/1（2026-11-04 首次探针的教训）。
       let preciseDecimals = null;
+      // 并发快照（审计 2026-12-28，#62/#70）：账号多时串行快照把探针拖到十几秒
+      const { mapLimit } = require('./bulk');
       const snapshot = async () => {
         const remain = new Map();
-        for (const raw of usable) {
+        const pairs = await mapLimit(usable, 4, async (raw) => {
           try {
             const a = await authStore.ensureFresh(raw);
             const q = await billing.fetchCredits('cn', a);
             if (q.ok && q.total != null) {
-              remain.set(String(a.id), q.totalPrecise != null ? q.totalPrecise : q.total);
-              if (q.preciseDecimals != null && (preciseDecimals == null || q.preciseDecimals > preciseDecimals)) {
-                preciseDecimals = q.preciseDecimals;
-              }
+              return { id: String(a.id), val: q.totalPrecise != null ? q.totalPrecise : q.total, dec: q.preciseDecimals };
             }
           } catch (e) { /* 单账号失败不影响快照其余账号 */ }
+          return null;
+        });
+        for (const p of pairs) {
+          if (!p) continue;
+          remain.set(p.id, p.val);
+          if (p.dec != null && (preciseDecimals == null || p.dec > preciseDecimals)) preciseDecimals = p.dec;
         }
         return remain;
       };

@@ -68,7 +68,23 @@ const DEFAULT_CLOUD_UPSTREAM = [
 // 「本地挂了用云端凑」。model-text 两边同名同后端，无需映射；
 // model-artifact-validate 在云端没有对应物，**刻意不映射**——404 如实失败，
 // 不把它悄悄变成一次普通聊天。
-const DEFAULT_CLOUD_ALIASES = { 'glm-5': 'glm-53' };
+//
+// 2026-12-17 P1-3：收进社区常见的点号/旧代写法（用户会写、上游原名 404，
+// 见 ThedoRap/free-riding-agent 别名表）——映射到云端真实路由名，而不是
+// 静默兜底成 model-text（那会让用户以为在跑某个模型，实际换成了另一个）。
+// 权威来源仍是云端的 7 个路由名（见上 DEFAULT_CLOUD_UPSTREAM）。
+const DEFAULT_CLOUD_ALIASES = {
+  'glm-5': 'glm-53',
+  'glm-5.3': 'glm-53',
+  'glm-5.3-flash': 'glm-53-flash',
+  'deepseek-v4.1': 'deepseek-v4-pro',
+  'deepseek-v4.1-pro': 'deepseek-v4-pro',
+  'deepseek-v4.1-flash': 'deepseek-v41-flash',
+  'kimi-k3.1-pro': 'kimi-k31',
+  'kimi-k3.1': 'kimi-k31',
+  'qwen-3.8-flash': 'qwen38-flash',
+  'qwen3.8-flash': 'qwen38-flash',
+};
 
 // /v1/models 对外暴露的条目。
 //
@@ -171,7 +187,10 @@ function normalize(raw) {
     cloud_upstream: r && Array.isArray(r.cloud_upstream) && r.cloud_upstream.length
       ? r.cloud_upstream.map(String)
       : DEFAULT_CLOUD_UPSTREAM.slice(),
-    cloud_aliases: hasCloudAliases ? { ...r.cloud_aliases } : { ...DEFAULT_CLOUD_ALIASES },
+    // cloud_aliases 与 aliases 不同：内置点号/旧代别名随版本新增时，存量配置
+    // 文件里没有这些键也要生效（否则升级后老用户拿不到新别名）；文件里的键
+    // 覆盖默认值。
+    cloud_aliases: { ...DEFAULT_CLOUD_ALIASES, ...(hasCloudAliases ? r.cloud_aliases : {}) },
     fallback: r && typeof r.fallback === 'string' && r.fallback ? r.fallback : DEFAULTS.fallback,
   };
 }
@@ -213,7 +232,7 @@ function reset() {
 // direct_inference_model_specs 拒绝非 claude-* 名，真实模型只出现在 label 里）。
 // 按 **key 的通道** 把路由名解析成带前缀的网关模型名——一个 profile 配一把
 // 通道 key，同样的 claude-sonnet-5 在 qoder key 下落 Qwen3.8-Flash、在搭子
-// key 下落 L0。映射表与 cc-switch 四个 9082 provider 的 env 档位一一对应。
+// key 下落 L0。映射表与 cc-switch 四个网关 provider（均指 9080）的 env 档位一一对应。
 // key 没绑通道时不解析（返回 null 走原 fallback）——不限通道的 key 配哪个
 // profile 都可能，替它选通道等于编造。
 const CLAUDE_ROUTES = {
@@ -308,6 +327,35 @@ function catalogModels() {
 }
 
 /**
+ * 云端链路的「已知客户端路由名」并集。
+ *
+ * 本机桌面客户端的清单会随版本增删（2026-12-17 云端目录同步后从 36 缩到 21，
+ * 本机新版 opencode.json 又只剩 18），而包内默认清单（33 条）与
+ * data/dumate-catalog.json 快照记着更全的历史实测集合。
+ * toCloudModel 用这个并集做「客户端自己会在云端网关上用的名字」，
+ * 避免装了新版客户端反而把 kimi-k3 之类仍可用的名字静默兜底成 model-text。
+ * 只影响云端名空间归一，不改变 /v1/models 的暴露清单与 mapModel 的判据。
+ */
+let _cloudCatalogSet = null;
+function cloudCatalogModels() {
+  if (_cloudCatalogSet) return _cloudCatalogSet;
+  const ids = new Set(catalogModels());
+  for (const p of [
+    path.join(__dirname, 'dumate-catalog.default.json'),
+    path.join(DATA_DIR, 'dumate-catalog.json'),
+  ]) {
+    try {
+      const j = JSON.parse(fs.readFileSync(p, 'utf8'));
+      if (j && j.models && typeof j.models === 'object') {
+        for (const k of Object.keys(j.models)) ids.add(k);
+      }
+    } catch (e) { /* 缺文件/损坏就跳过，不影响当前清单 */ }
+  }
+  _cloudCatalogSet = ids;
+  return ids;
+}
+
+/**
  * 清单条目是否允许出现在对外模型面（/v1/models 与管理端模型信息表）。
  * `DUMATE_EXPOSE_CATALOG=0` 回到「只列 exposed」的老行为——两处必须用
  * 同一个判据，否则会出现「/v1/models 不列、管理端却显示 20 行直传」。
@@ -395,7 +443,10 @@ function toCloudModel(name) {
   // 选 qwen3.5-27b / dm-auto-model/text.L0 却拿到 deepseek 的答案，200 无
   // 从察觉（与 mapModel 的 {catalog} 同一判据，两处必须一致）。
   // 云端若真的不接受某个名字，应当如实 404 而不是静默换模型。
-  if (catalogModels().has(base)) return base;
+  // 注意：本机可能装着新版桌面客户端（清单缩到 18 条，不含 kimi-k3），而
+  // 包内默认清单（33 条）与云端目录快照是更全的历史实测集合——三者取并集，
+  // 避免「装了客户端反而把云端可用的 kimi-k3 静默兜底成 model-text」。
+  if (cloudCatalogModels().has(base)) return base;
   const viaCloud = cfg.cloud_aliases[base];
   if (viaCloud && cfg.cloud_upstream.includes(viaCloud)) return viaCloud;
   const viaAlias = cfg.aliases[base];

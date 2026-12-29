@@ -11,9 +11,13 @@ const pointsAgg = require('../../points-agg');
 // 余额变动流水（施工包 C / GAP F4）：时间线/曲线/速率三个只读视图
 const balanceHist = require('../../balance-hist');
 const { sendJSON } = require('../router');
+const { safeDecode } = require('../qs');
 
 const CACHE_TTL_MS = 60 * 1000;
 let cache = { at: 0, data: null };
+// single-flight（审计 2026-12-28，admin-verified #89）：仪表盘会同时请求
+// /points 与 /accounts，两边都要积分；无单飞时缓存未命中各自打一次上游。
+let inflightPoints = null;
 
 function upstreamJSON(port, urlPath, timeout = 8000) {
   return new Promise((resolve) => {
@@ -53,8 +57,8 @@ function listAccounts() {
   const webAccounts = require('../../accounts');
   const webByAccountId = new Map();
   for (const w of webAccounts.load().accounts) {
-    const c = webAccounts.parseCookie(w.cookie);
-    const id = c['bce-login-accountid'] || w.uid || '';
+    const sum = webAccounts.cookieSummary(w.cookie);
+    const id = sum.account_id || w.uid || '';
     if (id) webByAccountId.set(id, w);
   }
 
@@ -237,6 +241,14 @@ async function fetchPoints(opts = {}) {
 // 上游查询），并发两轮除了加倍上游压力没有任何收益。
 let observeInFlight = false;
 
+/** 余额查询单飞：并发调用复用同一个 in-flight 请求（审计 2026-12-28，#89）。 */
+function getPoints(force = false) {
+  if (inflightPoints) return inflightPoints;
+  const p = fetchPoints({ force }).finally(() => { inflightPoints = null; });
+  inflightPoints = p;
+  return p;
+}
+
 const routes = [
   {
     method: 'GET',
@@ -246,7 +258,9 @@ const routes = [
       if (!force && cache.data && Date.now() - cache.at < CACHE_TTL_MS) {
         return sendJSON(res, 200, { ...cache.data, cached: true });
       }
-      const out = await fetchPoints();
+      // force 必须透传给 fetchPoints：否则 refresh=1 只跳过本层早退，fetchPoints
+      // 仍会命中同一个缓存，然后 cache.at 被刷新成现在——点刷新拿到旧数还延长了 TTL
+      const out = await getPoints(force);
       if (!out.ok) return sendJSON(res, 502, { error: out.error });
       cache = { at: Date.now(), data: out.data };
       return sendJSON(res, 200, { ...out.data, cached: false });
@@ -266,7 +280,7 @@ const routes = [
       let activePoints = null;
       let pointsError = null;
       try {
-        const out = await fetchPoints();
+        const out = await getPoints();
         if (out.ok) activePoints = { left: out.data.left, total: out.data.total, used: out.data.used };
         else pointsError = out.error;
       } catch (e) {
@@ -300,13 +314,18 @@ const routes = [
     method: 'GET',
     path: '/balance-timeline',
     handler: ({ res, req }) => {
-      const q = (k) => decodeURIComponent((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
+      const q = (k) => safeDecode((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
+      // limit<=0 在 balance-hist 里的语义是「不限」，但 `parseInt('0') || 200`
+      // 会把它改成 200：余额趋势页请求整窗（limit=0）时只拿到最新 200 行，
+      // 图与窗口消耗都少算。只有参数**缺省**才用 200，显式 0 原样透传。
+      const limitRaw = q('limit');
+      const limit = limitRaw === '' ? 200 : (Number.isFinite(parseInt(limitRaw, 10)) ? parseInt(limitRaw, 10) : 200);
       const r = balanceHist.timeline({
         account: q('account') || null,
         source: q('source') || null,
         from: Number(q('from')) || 0,
         to: Number(q('to')) || 0,
-        limit: parseInt(q('limit'), 10) || 200,
+        limit,
       });
       require('../auth').audit('admin', 'balance_timeline_read', q('account') || 'all', `${r.rows.length} 行`);
       return sendJSON(res, 200, { ok: true, ...r });
@@ -317,12 +336,16 @@ const routes = [
     method: 'GET',
     path: '/balance-curve',
     handler: ({ res, req }) => {
-      const q = (k) => decodeURIComponent((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
+      const q = (k) => safeDecode((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
+      // 上限钳制（审计 2026-12-28，admin-verified #90）：maxPoints 原先无上限，
+      // 传 1e9 会让降采样内存爆掉；钳到 [1, 2000]。
+      const mpRaw = parseInt(q('maxPoints'), 10);
+      const maxPoints = Number.isFinite(mpRaw) && mpRaw > 0 ? Math.min(mpRaw, 2000) : 400;
       const r = balanceHist.curve({
         account: q('account') || null,
         from: Number(q('from')) || 0,
         to: Number(q('to')) || 0,
-        maxPoints: parseInt(q('maxPoints'), 10) || 400,
+        maxPoints,
       });
       require('../auth').audit('admin', 'balance_curve_read', q('account') || 'all', `${r.total} 点`);
       return sendJSON(res, 200, { ok: true, ...r });
@@ -333,11 +356,15 @@ const routes = [
     method: 'GET',
     path: '/balance-rate',
     handler: ({ res, req }) => {
-      const q = (k) => decodeURIComponent((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
+      const q = (k) => safeDecode((req.url.match(new RegExp(`[?&]${k}=([^&]*)`)) || [])[1] || '');
       const hours = parseInt(q('hours'), 10) || 0;
+      // windowMs 钳制（审计 2026-12-28，admin-verified #90）：允许负值/超大值会让
+      // 速率计算窗口无界；限定 (0, 7 天]，非法回落 1 天。
+      const wmRaw = hours > 0 ? hours * 3600000 : Number(q('windowMs'));
+      const windowMs = Number.isFinite(wmRaw) && wmRaw > 0 ? Math.min(wmRaw, 7 * 86400000) : 86400000;
       const r = balanceHist.rate({
         account: q('account') || null,
-        windowMs: hours > 0 ? hours * 3600000 : (Number(q('windowMs')) || 86400000),
+        windowMs,
       });
       require('../auth').audit('admin', 'balance_rate_read', q('account') || 'all', `窗口 ${Math.round(r.window_ms / 3600000)}h`);
       return sendJSON(res, 200, { ok: true, ...r });
@@ -383,6 +410,26 @@ const routes = [
       }
     },
   },
+  {
+    // 实测倍率账本（2026-12-24，P1 成本可视化 / issue #32）：
+    // 「从哪天开始变贵、涨了多少、哪个后端最贵」的时间序列视图。
+    //
+    // 为什么挂在积分页而不是模型页：模型页给的是**当前值**（一格 tooltip），
+    // 而 issue #32 的诉求是「大概十一月初的时候 2w5 积分还是有 8 亿 token」
+    // 这种**跨周对比**——那需要一条序列，不是一格数字。
+    //
+    // 只读本地缓存，零上游调用、零积分消耗（与 /balance-* 三个视图同一纪律）。
+    method: 'GET',
+    path: '/rate-ledger',
+    handler: ({ res, req }) => {
+      const backend = safeDecode((req.url.match(/[?&]backend=([^&]*)/) || [])[1] || '');
+      const ledger = require('../../dumate-rate-ledger').ledger();
+      if (!backend) return sendJSON(res, 200, ledger);
+      const row = ledger.rows.find((r) => r.backend === backend || (r.aliases || []).includes(backend));
+      return sendJSON(res, row ? 200 : 404, row ? { ok: true, ...row } : { ok: false, error: `账本里没有「${backend}」的实测记录`, count: ledger.rows.length });
+    },
+  },
 ];
 
 module.exports = { routes };
+

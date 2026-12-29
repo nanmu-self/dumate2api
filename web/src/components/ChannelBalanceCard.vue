@@ -73,6 +73,7 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { RightOutlined } from '@ant-design/icons-vue'
@@ -109,10 +110,14 @@ function errorDetail(r: ChannelBalanceRow): string {
   return parts.join('\n')
 }
 
+// 仪表盘刷新与卡片自身按钮可能并发触发，旧响应的慢结果不能覆盖新结果
+let loadSeq = 0
 async function load(force = false) {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const { data } = await channelBalanceApi.snapshot(force)
+    if (seq !== loadSeq) return
     if (data.ok) {
       rows.value = data.channels || []
       at.value = data.at || 0
@@ -122,10 +127,11 @@ async function load(force = false) {
       loadErr.value = data.error || '读取通道额度快照失败'
     }
   } catch (e: any) {
+    if (seq !== loadSeq) return
     // 卡片拉不到不影响仪表盘其他区块；横幅说明原因，下次刷新再试
-    loadErr.value = e?.response?.data?.error || e?.message || '读取通道额度快照失败'
+    loadErr.value = errText(e, '读取通道额度快照失败')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

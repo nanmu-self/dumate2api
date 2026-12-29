@@ -48,7 +48,7 @@
           <a-switch v-model:checked="visibleOnly" size="small" aria-label="只看已启用模型" />
         </label>
         <!-- 清缓存重取：换了会员等级 / 新加账号后不必等 TTL 到期 -->
-        <a-button v-if="channel === 'traework'" size="small" :loading="clearCacheLoading" :disabled="clearCacheLoading" @click="emit('clear-cache')">
+        <a-button v-if="channel === 'traework' && canClear !== false" size="small" :loading="clearCacheLoading" :disabled="clearCacheLoading" @click="emit('clear-cache')">
           清缓存重取
         </a-button>
         <!-- 排序：只要有倍率数据就给下拉。早先写死「TRAE / Qoder 才有」，
@@ -148,6 +148,11 @@
               </div>
             </a-tooltip>
             <div v-else class="rate-num num">{{ record.rate.toFixed(2) }}×</div>
+            <!-- 较上次实测的变化（#32）：没变过 / 第一次测（无历史）为 null 不显示；
+                 5% 以内视作测量噪声（余额两位小数的精度） -->
+            <a-tooltip v-if="driftWarn(record)" :title="driftTip(record)">
+              <a-tag :color="driftColor(record)" class="ml-1">{{ driftPctText(record) }}</a-tag>
+            </a-tooltip>
           </div>
           <!-- Qoder 的错峰/免费模型 rate 就是 0，只显示 0 会被读成「完全不扣费」
                而它的原价（original_price_factor）其实是 0.1——两个一起给 -->
@@ -155,9 +160,15 @@
             原价 {{ record.rateOriginal.toFixed(2) }}×
           </div>
           <!-- 拿不到就显示「—」并说明原因，**不估算**：
-               编一个数字会让人以为真能按那个价扣 -->
-          <a-tooltip v-else-if="record.rate == null" :title="rateHint">
-            <span class="text-xs text-slate-500">— <span class="src-tag">{{ channel === 'dumate' ? '未实测' : '无此数据' }}</span></span>
+               编一个数字会让人以为真能按那个价扣。
+               搭子已过期的实测倍率单独标「已过期」——过期数字不当权威展示，
+               但「测过、测于何时的值是多少」要能看见（#32 倍率漂移可观测） -->
+          <a-tooltip v-else-if="record.rate == null"
+            :title="record.channel === 'dumate' && record.rateStale ? staleRateTip(record) : rateHint">
+            <span v-if="record.channel === 'dumate' && record.rateStale" class="text-xs text-amber-600">
+              — <span class="src-tag">已过期</span>
+            </span>
+            <span v-else class="text-xs text-slate-500">— <span class="src-tag">{{ channel === 'dumate' ? '未实测' : '无此数据' }}</span></span>
           </a-tooltip>
         </template>
 
@@ -250,6 +261,16 @@
           </div>
           <!-- verified === false 出现在清单条目（桌面配置或云端目录）上：名字存在但本仓没实测过 -->
           <a-tag v-if="record.verified === false" color="orange" class="mt-1">未实测</a-tag>
+          <!-- P1-3 可用性探针结论（只对搭子；7 天 TTL）。探针判 dead/denied 的
+               模型 /v1/models 默认不暴露（管理端照样列出，便于排查） -->
+          <a-tooltip v-if="record.availability && record.availability.status !== 'ok'"
+            :title="`${record.availability.message || record.availability.status}（${relTime(record.availability.checked_at)}）`">
+            <a-tag v-if="record.availability.status === 'dead'" color="red" class="mt-1">探针：不存在</a-tag>
+            <a-tag v-else-if="record.availability.status === 'denied'" color="orange" class="mt-1">探针：无权限</a-tag>
+            <a-tag v-else-if="record.availability.status === 'required_headers'" color="orange" class="mt-1">探针：需官方头</a-tag>
+            <a-tag v-else color="default" class="mt-1">探针：其他错误</a-tag>
+          </a-tooltip>
+          <a-tag v-else-if="record.availability && record.availability.status === 'ok'" color="green" class="mt-1">探针：可用</a-tag>
         </template>
 
         <template v-else-if="column.key === 'prefixed'">
@@ -270,6 +291,7 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import { computed, onMounted, ref, watch } from 'vue'
 import client from '@/api/client'
@@ -296,6 +318,8 @@ const props = defineProps<{
   merged?: boolean
   /** 清缓存请求在途：父组件传入，防重复点击 */
   clearCacheLoading?: boolean
+  /** 清缓存是写操作（POST）：viewer 只读时隐藏按钮 */
+  canClear?: boolean
 }>()
 
 const emit = defineEmits<{ (e: 'clear-cache'): void }>()
@@ -349,6 +373,32 @@ const rateHint = computed(() =>
     : '上游未下发该模型的倍率',
 )
 
+// —— 倍率漂移与过期态（#32）——
+// 阈值 5%：余额只有两位小数，探针本身的相对误差在 1~2%，低于 5% 的变动分不清
+// 是改价还是噪声，不弹警示标签（完整说明仍在 rateNote 的 tooltip 里）。
+// 没变过 / 第一次测（无历史）时 rateDriftPct 为 null，不显示任何标签。
+function driftWarn(record: ModelInfoRow) {
+  if (props.channel !== 'dumate' || record.rateDriftPct == null) return false
+  return Math.abs(record.rateDriftPct) >= 5
+}
+function driftColor(record: ModelInfoRow) {
+  return (record.rateDriftPct ?? 0) > 0 ? 'orange' : 'green'
+}
+function driftPctText(record: ModelInfoRow) {
+  const p = Number(record.rateDriftPct)
+  if (!Number.isFinite(p)) return ''
+  return `${p > 0 ? '↑' : '↓'}${Math.abs(p)}%`
+}
+function driftTip(record: ModelInfoRow) {
+  if (record.rateDriftPct == null || record.ratePrev == null) return ''
+  const p = Number(record.rateDriftPct)
+  return `较上次实测 ${record.ratePrev} → ${record.rate} ${record.rateUnitText || ''}（${p > 0 ? '+' : ''}${p}%，${p > 0 ? '变贵' : '变便宜'}；上次测于 ${relTime(record.ratePrevAt)}）`
+}
+function staleRateTip(record: ModelInfoRow) {
+  const age = record.rateAgeDays != null ? `${record.rateAgeDays} 天前` : '时间未知'
+  return `上次实测 ${record.rateStaleValue} ${record.rateStaleUnitText || ''}（${age}），已超过 7 天 TTL，不再作为当前倍率显示——点上方「计费自检」重测`
+}
+
 const srcText = (s?: ModelFieldSource | null) =>
   s === 'upstream' ? '上游'
     : s === 'measured' ? '实测'
@@ -389,7 +439,10 @@ const displayRows = computed(() => {
   return out
 })
 
+// 领号判废：channel/preloaded 变化会重入，旧通道的慢响应晚到不能写新视图
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   // 已预载就直接用（模型页按通道拉过一份，不必再打一次）
   if (props.preloaded && props.preloaded.length) {
     rows.value = props.preloaded
@@ -397,15 +450,18 @@ async function load() {
     return
   }
   loading.value = true
+  const ch = props.channel
   try {
-    const { data } = await client.get('/models/info', { params: { channel: props.channel } })
+    const { data } = await client.get('/models/info', { params: { channel: ch } })
+    if (seq !== loadSeq || ch !== props.channel) return
     rows.value = data.rows || []
     error.value = data.error || ''
   } catch (e: any) {
+    if (seq !== loadSeq || ch !== props.channel) return
     rows.value = []
-    error.value = e?.response?.data?.error || e?.message || '取模型信息失败'
+    error.value = errText(e, '取模型信息失败')
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 

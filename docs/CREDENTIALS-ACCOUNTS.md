@@ -79,9 +79,10 @@
 `fallback.available=true` 时请求仍能成功但走的是网页池，排障时必须知道这点。
 `DUMATE_WEB_FALLBACK=0` 可关掉。
 
-**千问没有网页凭证这个概念**：它的「两套」是**先后两代**（旧的只读客户端
-`auth-v2.dat` → 现在的自持凭证账号池），不是并行两条链路。所以上面那张表里
-「网页凭证」只适用于搭子。
+**千问没有网页凭证这个概念**：它的「两套」是**先后两代**（早期版本直接读客户端
+`auth-v2.dat` 当凭证源 → 现在的自持凭证账号池），不是并行两条链路。所以上面那张表里
+「网页凭证」只适用于搭子。**但两代之间不是干净的替换**：官方文件到今天仍有两个在读
+入口（设备指纹 + 收编兜底），其中收编路径还会写回一次，见下一段。
 
 **千问不需要「走客户端」，安装目录也不再是必需**（2026-10-14 起）：
 
@@ -96,8 +97,22 @@
    machineId**（都取自客户端那份），这是预期行为，不是 bug。
 
 凭证本身（access/refresh token）走 `login.js` 的 **OAuth device flow + PKCE** 自取，
-存在 `data/qwenwork-accounts.json`，**不碰客户端的 `auth-v2.dat`**——所以换账号
-不需要开客户端，两个账号也能并存。`credentials.js` 现在只剩 `machineId()` 在用。
+存在 `data/qwenwork-accounts.json`——所以换账号不需要开客户端，两个账号也能并存。
+**日常换票链路完全不读写客户端的 `auth-v2.dat`**。
+
+`credentials.js` 未被自持化淘汰，它现在恰好三个用途点（核验命令
+`grep -rn "require('./credentials')" src/` → 只应命中 `src/qwenwork/auth.js` 的两处：
+收编函数与 `genMachineId`；多一个命中就是口径漂移）：
+
+| 调用方 | 用途 | 是否写盘 |
+|---|---|---|
+| `auth.genMachineId()` → `credentials.machineId()` | 读设备指纹（`~/.qoderworkcn/.auth/machine_id`，与 `auth-v2.dat` 不是同一个文件） | 否 |
+| `auth.adoptOfficialAndRefresh()` 收编判据 | 读官方 `auth-v2.dat` 一次，取「客户端有没有比我们新的 refreshToken」 | 否 |
+| 同函数的写回分支 | 换票成功后**重读通过**才原子写回一次，把新 token 交还官方客户端 | **是——全仓唯一的官方文件写方** |
+
+判定清单以 `src/qwenwork/auth.js` 的 `adoptOfficialAndRefresh` 函数头为准（改判定
+跟着代码走）；「为什么不写不行、为什么写前要重读、当初谁写的」唯一陈述在
+`docs/CHANNEL-QWENWORK.md`「官方登录态收编与写回守卫」一节——本文件只登记调用方，不重抄判据。
 
 **`lastError` 是「最近一次结果」，不是「历史故障」**（2026-10-02 修）。三条不变量：
 
@@ -122,3 +137,44 @@
   两个界面（仪表盘账号卡、账号管理页）共用这个工具，不要各写一份——上一版就是
   因为各写一份且判据写反，才出现「同一账号一处红一处不红」的漂移。旧的无时间戳
   遗留值已一次性清理（2026-10-02）。
+
+**多 profile 桌面导入 / 账号身份口径（2026-12-17 P1-2，社区 auth / nircikt / plus 同款）**：
+
+- **`auth-import.js` 读全部个人版 profile**：`auth.accountProfiles[]` 每项
+  `{profileId, loginType, bceAccountId, bceUserId, displayName, encryptedCookies}`
+  各自解密（深一层 `encryptedCookies` 优先；激活 profile 缺失时回退顶层
+  `auth.cookies`；无 `accountProfiles` 的旧版仍解顶层 cookies）。单个 profile
+  解密失败/无凭据只进 `failed` 列表，不拖垮其余；`loginType` 非 `bce` 跳过；
+  已过期 cookie（`expirationDate <= now`）过滤。`/api/admin/web-accounts/import-desktop`
+  支持 `all: true`（全部 profile）或 `profileId` 指定；默认仍只导当前激活 profile
+  （旧前端兼容）。导入时把 `uid`（`bceAccountId` 优先）与 `nickname`（`displayName`）
+  真正落进账号记录——旧实现只塞进响应、没写库。
+- **身份判重与防串号**：`accounts.cookieSummary` 增加 `account_id`（来自 cookie 的
+  `bce-login-accountid`，与 `bceAccountId` 同值）、`has_session`、`has_user_info`。
+  `accounts.findDuplicate`（create / update / account-transfer 共用）**优先比 uid**，
+  没有 uid 才退回 BDUSS 尾。`accounts.update` 换 cookie 时：已有账号身份（`uid` 或旧
+  cookie 的 `bce-login-accountid`）与新 cookie 身份冲突 → 拒绝（防把 A 的 cookie 写进
+  B）；`backfillNickname` 遇到 `user/info` 返回的 `bceAccountId` 与记录 uid 不一致时
+  只记 `last_error` 不覆盖。`userInfo` 的 `uid` 优先取 `bceAccountId`。
+- **Cookie 工具收口到 `src/cookie.js`**：引号感知切分（`bce-user-info="a;b=c"` 不再被
+  `;` 撕开）、只剥成对的外层引号、`O'Brien` 之类撇号不误伤；`normalizeCookie`、
+  `mergeSetCookies`（同名替换/多份同名清旧/`Max-Age<=0` 或过期 `Expires` 删除）、
+  `buildCookieHeader`（域过滤 + 按值特殊字符加引号）、`extractCsrfToken`（只读，当前
+  **不默认发送** csrf 头——未实测上游是否需要）。
+- **302 + Set-Cookie 轮换**：`dumate-web.js` 的 GET 请求遇到 3xx 且带 `Set-Cookie` 时
+  合并后**同域重试一次**（POST 不重放副作用；302 也不触发换域，仍只认裸 403 / GET
+  空 200）；3xx 判 `expired: true`（失效会话会被 302 到登录页）。`userInfo` 把轮换后的
+  cookie 带出（`cookie` 字段），`backfillNickname` 写回账号记录。`web-pool.getToken`
+  的 `token/get`（只读 GET）同样处理并在成功后写回 `web-accounts.json`。
+
+**搭子出站请求头形状与虚拟设备（2026-12-17 P1-1 离线脚手架）**：`src/client-shape.js`
+的 `dumateChatHeaders(account, opts)` 是 `callModel`/`streamOnce` 共用唯一构造点。
+2026-12-17 真机 A/B 后**默认已切 `official`**（`DUMATE_CLIENT_SHAPE=web` 可一键退回旧的
+`X-Dumate-Client-Type: web` + `X-Dumate-Account-Id: global`）；`official` 发官方聊天 UA、per-account `bceAccountId` 账号头（**cookie 的 `bce-login-accountid` 优先于记录上可能是旧 userId UUID 的 `uid`**）、`X-Dumate-Prd-Source: personal`、
+每次尝试新 `X-Dumate-Request-Id`/`Traceparent`、`Baggage`、虚拟设备头
+`X-Dumate-Device-Id: 1|windows.<64hex>` 与 `X-Dumate-Session-Id`（进站 `x-dumate-session-id`
+优先，否则本仓 `session_key` 短 hash）。设备 ID 按账号随机 GUID → HMAC-SHA256(key=GUID,
+msg="qianfan") 派生，首次经 `accounts.ensureDeviceId` 文件锁内写进 `web-accounts.json` 的
+`deviceId`（不同账号不共享，不用真实 MachineGuid）。真机 A/B（2026-12-17，两个账号）：`model-text` 两形状都 200；`official` 解锁
+`ernie-v55-flash-preview`/`doubao-seed-2-1-lite`（web 下 400 required headers invalid），
+`minimax-m4`/`glm-54` 从 400 变 403 `model_access_denied`（两账号均无权限）。

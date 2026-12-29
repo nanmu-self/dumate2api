@@ -20,9 +20,9 @@
     <template #introMessage>凭证由本项目持有，可自动续期</template>
     <template #introDescription>
       <div>
-        千问办公的登录态在官方客户端的 <code>auth-v2.dat</code> 里，我们只能读；
         TRAE Work 的凭证存在 <code>data/traework-accounts.json</code>，是我们自己
-        走 OAuth 换来的。
+        走 OAuth 换来的（千问办公也已改为自持凭证 <code>data/qwenwork-accounts.json</code>，
+        不再读官方客户端的 auth-v2.dat）。
       </div>
       <div class="mt-1">
         所以 access token 到期时网关会用 refresh token 自动换新，
@@ -73,6 +73,7 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -81,6 +82,8 @@ import StatusTag from '@/components/StatusTag.vue'
 import TokenExpiryTag from '@/components/TokenExpiryTag.vue'
 import LastErrorCell from '@/components/LastErrorCell.vue'
 import { channelStore, isTraework } from '@/stores/channel'
+import { regionParam, regionStore } from '@/stores/region'
+import { nowTick } from '@/utils/clock'
 import { traeworkApi } from '@/api/traework'
 import type { TraeworkStatus } from '@/api/traework'
 
@@ -104,10 +107,10 @@ const soonestAt = computed(() => {
   return Math.min(...list.map((a) => a.expiresAt as number))
 })
 const soonestSoon = computed(
-  () => !!soonestAt.value && soonestAt.value - Date.now() < 24 * 3600 * 1000,
+  () => !!soonestAt.value && soonestAt.value - nowTick.value < 24 * 3600 * 1000,
 )
 const anyRefreshExpired = computed(
-  () => rows.value.some((a) => a.enabled && !!a.refreshExpiresAt && Date.now() >= a.refreshExpiresAt),
+  () => rows.value.some((a) => a.enabled && !!a.refreshExpiresAt && nowTick.value >= a.refreshExpiresAt),
 )
 
 const columns = [
@@ -124,24 +127,30 @@ function goAccounts() {
   router.push('/web-accounts')
 }
 
+// 登录态按区域取，且切区域时旧慢响应不能覆盖新视图（领号判废）
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    const { data } = await traeworkApi.status()
+    const { data } = await traeworkApi.status(regionParam() as 'cn' | 'intl' | undefined)
+    if (seq !== loadSeq) return
     status.value = data
     loadErr.value = ''
   } catch (e: any) {
-    loadErr.value = e?.response?.data?.error || e?.message || '读取失败'
+    if (seq !== loadSeq) return
+    loadErr.value = errText(e, '读取失败')
     status.value = {
-      ready: false, error: e?.message || '读取失败', accounts: 0,
+      ready: false, error: errText(e, '读取失败'), accounts: 0,
       cnAccounts: 0, intlAccounts: 0,
       mode: 'multi', modeNote: '', rows: [],
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
 onMounted(() => { if (isTraework()) load() })
 watch(() => channelStore.current, () => { if (isTraework()) load() })
+watch(() => regionStore.current, () => { if (isTraework()) load() })
 </script>

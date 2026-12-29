@@ -3,7 +3,7 @@
     <PageHeader title="备份与还原" sub="表驱动：勾选分区导出 / 预览合并零写盘 / 确认后落盘 — 覆盖全部通道的账号与配置">
       <template #actions>
         <a-button size="small" class="ghost-btn" :loading="loading" @click="loadAll">刷新</a-button>
-        <a-button type="primary" size="small" :disabled="!selected.size" @click="openExportConfirm">导出选中</a-button>
+        <a-button v-if="isAdmin" type="primary" size="small" :disabled="!selected.size" @click="openExportConfirm">导出选中</a-button>
         <TableDensitySwitch />
 </template>
     </PageHeader>
@@ -12,23 +12,27 @@
       <template #message>导出默认脱敏 · 预览零写盘 · 导入按策略合并</template>
       <template #description>
         <div>
-          账号分区的 token/cookie 默认**剥掉**（分区标 redacted）；API Key、管理账户这类
+          账号分区的 token/cookie 默认<b>剥掉</b>（分区标 redacted）；API Key、管理账户这类
           <b>敏感分区</b>不勾「含凭据」直接拒绝导出，勾了还要过一次确认框——明文出网是显式动作。
         </div>
         <div class="mt-1">
           导入先「预览合并」（纯内存、不碰盘），看清 added / overwritten / skipped 再执行；
-          策略：保留本地（默认）/ 覆盖本地 / 保留两者。脱敏备份**覆盖**本地账号时会保留本地凭据字段——
+          策略：保留本地（默认）/ 覆盖本地 / 保留两者。脱敏备份<b>覆盖</b>本地账号时会保留本地凭据字段——
           「备份没带凭据」不等于「账号没有凭据」。
         </div>
       </template>
     </a-alert>
 
-    <a-alert v-if="err" type="warning" show-icon class="mb-3" :message="err" />
+    <a-alert v-if="!isAdmin" type="warning" show-icon
+      message="当前为只读（viewer）角色"
+      description="导出、预览合并与导入都是 POST（服务端会拒绝 viewer）；分区与数量仍可查看。" />
+
+    <a-alert v-if="err" type="warning" show-icon :message="err" />
 
     <!-- ========= 分区表 ========= -->
     <a-card :bordered="false" title="分区">
       <template #extra>
-        <a-button size="small" class="ghost-btn" @click="toggleAll">{{ allSelected ? '全不选' : '全选' }}</a-button>
+        <a-button v-if="isAdmin" size="small" class="ghost-btn" @click="toggleAll">{{ allSelected ? '全不选' : '全选' }}</a-button>
       </template>
       <a-table
         :data-source="rows"
@@ -44,13 +48,15 @@
             <a-checkbox
               :aria-label="`选择 ${record.label || record.id}`"
               :checked="selected.has(record.id)"
+              :disabled="!isAdmin"
               @change="(e: any) => togglePick(record.id, e.target.checked)"
             />
           </template>
           <template v-else-if="column.key === 'label'">
             <span>{{ record.label }}</span>
             <a-tag v-if="record.sensitive" color="red" style="margin-left: 6px">敏感</a-tag>
-            <a-tag v-else-if="record.kind === 'accounts'" style="margin-left: 6px">账号</a-tag>
+            <!-- 标签只为区分账号/对象分区；label 已以「账号」结尾时不再叠一个（否则「WorkBuddy 账号账号」） -->
+            <a-tag v-else-if="record.kind === 'accounts' && !String(record.label || '').includes('账号')" style="margin-left: 6px">账号</a-tag>
           </template>
           <template v-else-if="column.key === 'count'">
             <template v-if="record.exists">
@@ -71,7 +77,7 @@
       <div class="space-y-3" style="max-width: 760px">
         <label class="field-line">
           <span class="text-xs text-slate-400">备份文件（dumate2api-backup 信封 JSON）</span>
-          <input type="file" accept=".json,application/json" @change="onFile" />
+          <input type="file" accept=".json,application/json" aria-label="备份文件" :disabled="!isAdmin" @change="onFile" />
           <div v-if="envelope" class="text-xs text-slate-400 mt-1">
             已加载：{{ Object.keys(envelope.sections).length }} 个分区 ·
             生成于 {{ timeText(envelope.generatedAt) }} ·
@@ -81,15 +87,15 @@
 
         <div class="field-line">
           <span class="text-xs text-slate-400">冲突策略（同一分区里已存在的记录/键怎么处置）</span>
-          <a-radio-group v-model:value="policy">
+          <a-radio-group v-model:value="policy" :disabled="!isAdmin">
             <a-radio value="keepLocal">保留本地（默认、最安全）</a-radio>
             <a-radio value="overwrite">覆盖本地（备份里的值赢了）</a-radio>
-            <a-radio value="keepBoth">保留两者（命中的追加为分身）</a-radio>
+            <a-radio value="keepBoth">保留两者（仅列表类分区追加分身；对象类分区按保留本地处理）</a-radio>
           </a-radio-group>
           <span class="text-xs text-slate-400">改策略会让已有预览失效，需要重新预览后再执行。</span>
         </div>
 
-        <a-space>
+        <a-space v-if="isAdmin">
           <a-button size="small" :disabled="!envelope" :loading="previewing" @click="doPreview">预览合并</a-button>
           <a-button
             size="small" type="primary"
@@ -200,12 +206,14 @@ import { tableSize } from '@/stores/table'
 import TableDensitySwitch from '@/components/TableDensitySwitch.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { App } from '@/components/antd'
+import { errText } from '@/utils/errText'
 
 const { message } = App.useApp()
 import PageHeader from '@/components/PageHeader.vue'
 import LongErrorCell from '@/components/LongErrorCell.vue'
 import { backupApi, type BackupSectionRow, type BackupEnvelope, type BackupSectionResult } from '@/api/backup'
 import { fmtTime } from '@/utils/format'
+import { isAdmin } from '@/stores/auth'
 
 const loading = ref(false)
 const err = ref('')
@@ -233,23 +241,30 @@ function timeText(v: number | string): string {
   return Number.isNaN(d.getTime()) ? String(v) : fmtTime(d.getTime())
 }
 
+// 竞态守卫：刷新与导入后的重读并发在途，慢的旧响应会把导入后的分区表
+// 覆盖回导入前的快照，让导入成功的消息与表对不上
+let loadAllSeq = 0
 async function loadAll() {
+  const seq = ++loadAllSeq
   loading.value = true
   err.value = ''
   try {
     const { data } = await backupApi.sections()
+    if (seq !== loadAllSeq) return
     rows.value = data.sections || []
     // 已选里被后端移除的分区顺手清掉
     const ids = new Set(rows.value.map((r) => r.id))
     selected.value = new Set([...selected.value].filter((id) => ids.has(id)))
   } catch (e: any) {
-    err.value = e?.response?.data?.error || e?.message || '加载失败'
+    if (seq !== loadAllSeq) return // 旧请求的慢失败不能盖到新结果的横幅上
+    err.value = errText(e, '加载失败')
   } finally {
-    loading.value = false
+    if (seq === loadAllSeq) loading.value = false
   }
 }
 
 function togglePick(id: string, on: boolean) {
+  if (!isAdmin.value) return
   const next = new Set(selected.value)
   if (on) next.add(id)
   else next.delete(id)
@@ -258,6 +273,7 @@ function togglePick(id: string, on: boolean) {
 
 const allSelected = computed(() => rows.value.length > 0 && selected.value.size === rows.value.length)
 function toggleAll() {
+  if (!isAdmin.value) return
   selected.value = allSelected.value ? new Set() : new Set(rows.value.map((r) => r.id))
 }
 
@@ -269,6 +285,7 @@ const sensitivePicked = computed(() =>
 )
 
 function openExportConfirm() {
+  if (!isAdmin.value) return
   if (!selected.value.size) {
     message.warning('先勾选要导出的分区')
     return
@@ -277,6 +294,8 @@ function openExportConfirm() {
 }
 
 async function doExport() {
+  if (!isAdmin.value) return
+  if (exporting.value) return
   exporting.value = true
   try {
     const includeCreds = sensitivePicked.value.length > 0
@@ -285,7 +304,7 @@ async function doExport() {
     exportOpen.value = false
     message.success(`已导出 ${selected.value.size} 个分区${includeCreds ? '（含凭据）' : '（脱敏）'}`)
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '导出失败')
+    message.error(errText(e, '导出失败'))
   } finally {
     exporting.value = false
   }
@@ -308,6 +327,9 @@ const policy = ref<'keepLocal' | 'overwrite' | 'keepBoth'>('keepLocal')
 const previewing = ref(false)
 const importing = ref(false)
 const previewResult = ref<Record<string, BackupSectionResult> | null>(null)
+// 已执行导入的结果（与「预览」分开）：导入后 previewResult 置空、执行按钮
+// 禁用，避免把上次执行结果当预览计数再次导入（keepBoth 会重复追加账号）。
+const lastImport = ref<Record<string, BackupSectionResult> | null>(null)
 const ignored = ref<string[]>([])
 const importOpen = ref(false)
 const lastAction = ref('')
@@ -325,12 +347,18 @@ const policyLabel = computed(() =>
   policy.value === 'overwrite' ? '覆盖本地' : policy.value === 'keepBoth' ? '保留两者' : '保留本地',
 )
 
+let fileSeq = 0
 function onFile(ev: Event) {
+  if (!isAdmin.value) return
   const input = ev.target as HTMLInputElement
   const file = input.files && input.files[0]
   if (!file) return
+  // 快速连选两个文件时 FileReader 的 onload 完成顺序不确定，后完成的会覆盖
+  // envelope——可能界面显示 B 的文件、实际加载的是 A。领号判废，只认最后一次
+  const seq = ++fileSeq
   const reader = new FileReader()
   reader.onload = () => {
+    if (seq !== fileSeq) return // 已被更新的选文件顶掉，这份结果作废
     try {
       const parsed = JSON.parse(String(reader.result))
       if (parsed?.format !== 'dumate2api-backup' || parsed?.version !== 1) {
@@ -339,6 +367,7 @@ function onFile(ev: Event) {
       }
       envelope.value = parsed
       previewResult.value = null
+      lastImport.value = null
       ignored.value = []
       lastAction.value = ''
       previewStale.value = ''
@@ -352,7 +381,8 @@ function onFile(ev: Event) {
 }
 
 const resultRows = computed(() => {
-  const res = previewResult.value
+  // 预览优先；导入后 previewResult 已按设计清空，表格继续展示本次执行结果
+  const res = previewResult.value || lastImport.value
   if (!res) return []
   return Object.entries(res).map(([id, r]) => ({ id, ...r }))
 })
@@ -362,6 +392,8 @@ function totalOf(key: 'added' | 'overwritten' | 'skipped'): number {
 }
 
 async function doPreview() {
+  if (!isAdmin.value) return
+  if (previewing.value) return
   if (!envelope.value) return
   previewing.value = true
   lastAction.value = ''
@@ -369,33 +401,54 @@ async function doPreview() {
   try {
     const { data } = await backupApi.preview(envelope.value, policy.value)
     previewResult.value = data.results || {}
+    lastImport.value = null
     ignored.value = data.ignored || []
     message.success('预览完成（未写盘）')
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '预览失败')
+    message.error(errText(e, '预览失败'))
   } finally {
     previewing.value = false
   }
 }
 
 async function doImport() {
+  if (!isAdmin.value) return
+  if (importing.value) return
   if (!envelope.value) return
   importing.value = true
   try {
     const { data } = await backupApi.importBackup(envelope.value, policy.value)
     const results = data.results || {}
-    const failedSections = Object.values(results).filter((r: any) => r.error)
-    previewResult.value = results
+    const rows = Object.entries(results).map(([id, r]) => ({ id, ...(r as BackupSectionResult) }))
+    const failedSections = rows.filter((r) => r.error)
+    const written = rows.reduce((s, r) => s + (Number(r.added) || 0) + (Number(r.overwritten) || 0), 0)
+    const skipped = rows.reduce((s, r) => s + (Number(r.skipped) || 0), 0)
+    // 执行结果与预览分开存：previewResult 置空（执行按钮随之禁用），
+    // 否则上次执行结果会被当成预览计数，再点一次会重复追加（keepBoth）
+    lastImport.value = results
+    previewResult.value = null
+    previewStale.value = ''
     ignored.value = data.ignored || []
     importOpen.value = false
-    lastAction.value = failedSections.length
-      ? `已导入，但 ${failedSections.length} 个分区失败（见下表 error 列）：新增 ${totalOf('added')} · 覆盖 ${totalOf('overwritten')} · 跳过 ${totalOf('skipped')}`
-      : `已导入：新增 ${totalOf('added')} · 覆盖 ${totalOf('overwritten')} · 跳过 ${totalOf('skipped')}`
-    message[failedSections.length ? 'warning' : 'success'](
-      failedSections.length ? `导入完成，${failedSections.length} 个分区失败——见下方表格` : '导入完成')
+    if (!written && failedSections.length) {
+      // 有分区报错且一个都没写入 = 真失败，不能因为 HTTP 200 就说「已导入」
+      lastAction.value = `导入失败：没有任何分区写入（${failedSections.length} 个分区报错，跳过 ${skipped} 条）——详见下表 error 列`
+      message.error('导入失败：没有写入任何数据——见下方表格')
+    } else if (!written) {
+      // 零写入但无报错：策略为「保留本地」且内容全部已存在时的合法无变更，
+      // 不是失败——如实说明，别把「没有需要写入的变更」报成导入失败
+      lastAction.value = `没有需要写入的变更（跳过 ${skipped} 条，新增 0 · 覆盖 0）——备份内容与本地一致，或按策略被保留`
+      message.info('没有需要写入的变更——见下方表格')
+    } else if (failedSections.length) {
+      lastAction.value = `已导入，但 ${failedSections.length} 个分区失败（见下表 error 列）：新增 ${rows.reduce((s, r) => s + (Number(r.added) || 0), 0)} · 覆盖 ${rows.reduce((s, r) => s + (Number(r.overwritten) || 0), 0)} · 跳过 ${skipped}`
+      message.warning(`导入完成，${failedSections.length} 个分区失败——见下方表格`)
+    } else {
+      lastAction.value = `已导入：新增 ${rows.reduce((s, r) => s + (Number(r.added) || 0), 0)} · 覆盖 ${rows.reduce((s, r) => s + (Number(r.overwritten) || 0), 0)} · 跳过 ${skipped}`
+      message.success('导入完成')
+    }
     await loadAll()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '导入失败')
+    message.error(errText(e, '导入失败'))
   } finally {
     importing.value = false
   }

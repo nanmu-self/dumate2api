@@ -57,7 +57,7 @@
       </template>
     </PageHeader>
 
-    <a-tabs v-model:activeKey="tab" @change="onTabChange">
+    <a-tabs v-model:activeKey="tab">
       <a-tab-pane key="gateway" tab="网关请求" />
       <a-tab-pane key="sessions" tab="按会话分组" />
       <!-- 「积分消费明细」是搭子上游的计费账单，两条直连通道都没有这份数据 -->
@@ -70,6 +70,8 @@
            否则分页总数与行内容对不上，会被读成日志少了 -->
       <div v-if="filterSession" class="mb-3">
         <a-tag color="geekblue" class="cursor-pointer select-none" title="点击取消会话筛选"
+          role="button" tabindex="0"
+          @keydown.enter.prevent="clearSession" @keydown.space.prevent="clearSession"
           closable @click="clearSession" @close.prevent="clearSession">
           只看会话 {{ filterSession }}
         </a-tag>
@@ -80,7 +82,7 @@
         :data-source="data?.rows ?? []"
         :locale="{ emptyText: reqlogsEmpty }"
         :columns="columns"
-        row-key="ts"
+        row-key="rowKey"
         :scroll="{ x: 1180 }"
         :sticky="{ offsetHeader: 58 }"
         :pagination="pagination"
@@ -350,6 +352,7 @@
         :sticky="{ offsetHeader: 58 }"
         :pagination="pointsPagination"
         :loading="pointsLoading"
+        :locale="{ emptyText: filterAccount ? '该账号在所选天数内没有消费记录——换账号或加大天数再看' : '所选天数内没有消费记录' }"
         @change="onPointsTableChange"
       >
         <template #bodyCell="{ column, record }">
@@ -432,6 +435,35 @@
 
           <div class="detail-label">映射模型</div>
           <div class="detail-value font-mono text-xs">{{ detail.mapped_model || '—' }}</div>
+
+          <!-- 上游真实模型：云端网关回传 X-Dumate-Gw-Realmodel，上游静默改路由
+               时只有它能揭开；桌面链路拿不到该头，如实显示「—」 -->
+          <template v-if="detail.real_model">
+            <div class="detail-label">真实后端</div>
+            <div class="detail-value font-mono text-xs">{{ detail.real_model }}</div>
+          </template>
+
+          <!-- 上游限流余量（P33）：搭子**流式**响应头 x-ratelimit-* 的原值。
+               有则显示、无则整块不出现（老记录与上游没带头的请求都没有这些字段）。
+               它是**上游节点/共享桶**的读数（P31 实测：8s 掉 347 次请求，而我们
+               两发最多 ~32 token），不是单账号配额——只展示，不做任何判断。 -->
+          <template v-if="detail.up_ratelimit_limit_requests != null || detail.up_ratelimit_remaining_requests != null">
+            <div class="detail-label">上游限流 · 请求</div>
+            <div class="detail-value font-mono text-xs" title="上游节点/共享桶读数，不是单账号配额">
+              remaining {{ detail.up_ratelimit_remaining_requests ?? '—' }}
+              <span class="text-slate-500"> / </span>
+              limit {{ detail.up_ratelimit_limit_requests ?? '—' }}
+            </div>
+          </template>
+
+          <template v-if="detail.up_ratelimit_limit_tokens != null || detail.up_ratelimit_remaining_tokens != null">
+            <div class="detail-label">上游限流 · Token</div>
+            <div class="detail-value font-mono text-xs" title="上游节点/共享桶读数，不是单账号配额">
+              remaining {{ detail.up_ratelimit_remaining_tokens ?? '—' }}
+              <span class="text-slate-500"> / </span>
+              limit {{ detail.up_ratelimit_limit_tokens ?? '—' }}
+            </div>
+          </template>
 
           <!-- 上游指纹（P1-3）：Qoder 的响应 model 恒为 auto，只有
                system_fingerprint 能区分真实后端。它是哈希不是名字，如实标「指纹」。 -->
@@ -616,7 +648,7 @@
             <template v-else-if="detail.upstream">
               <a-tag>{{ detail.upstream }}</a-tag>
             </template>
-            <span v-else class="text-slate-400">桌面后端（9080 / 9082）</span>
+            <span v-else class="text-slate-400">桌面后端（旧日志未记录链路来源）</span>
           </div>
 
           <div class="detail-label">流式</div>
@@ -634,6 +666,7 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import PageHeader from '@/components/PageHeader.vue'
 import ErrorBanner from '@/components/ErrorBanner.vue'
@@ -727,15 +760,14 @@ const statusOptions = [
   { label: '仅失败', value: 'err' },
 ]
 /** 空态区分「筛选太窄」和「真没日志」——两种情况用户该做的动作不同 */
+// 只描述**本页签真正生效**的筛选：账号筛选只属于积分消费明细页，
+// 挂在网关请求的空态上会让人以为是它把日志筛没了。
 const reqlogsEmpty = computed(() => {
+  if (filterSession.value) {
+    return `会话「${filterSession.value}」在所选天数内没有请求日志——可点上方标记取消会话筛选或加大天数`
+  }
   if (filterStatus.value !== 'all') {
     return `状态筛选「${filterStatus.value === 'ok' ? '仅成功' : '仅失败'}」下没有日志——切回「全部状态」或加大天数再看`
-  }
-  // 账号筛选也是筛选：只看某个账号时没有结果，要说「放宽账号筛选」，
-  // 而不是「所选天数内没有请求日志」——后者会被读成日志被清了
-  if (filterAccount.value !== null) {
-    const name = accountFilterOptions.value.find((o) => o.value === filterAccount.value)?.label
-    return `账号「${name ?? filterAccount.value}」在所选天数内没有请求日志——切回「全部账号」或加大天数再看`
   }
   return '所选天数内没有请求日志（记录按天滚动保留）'
 })
@@ -768,9 +800,9 @@ function sessionRow(record: SessionGroup) {
 
 function pickSession(record: SessionGroup) {
   filterSession.value = record.session_key
+  // tab 的 watch（下方）会负责重拉目标页签，这里不再手动 load，避免双发
   tab.value = 'gateway'
   page.value = 1
-  load()
 }
 
 function clearSession() {
@@ -797,7 +829,9 @@ const columns = [
   // 「127.0.0 / .1」；调用方 7%（83px）里密钥名折成多行、把整行撑高
   // （1440 视口实测）。这两列给到 8% / 10%，从时间、路径、模型、Token、
   // 扣费各让 1%（都是本来就单行省略或内容很短的列）。
-  { title: '时间', key: 'ts', width: '11%', sorter: (a: any, b: any) => new Date(a.ts).getTime() - new Date(b.ts).getTime(), defaultSortOrder: 'descend' },
+  // 服务端排序（sorter: true）：数据是服务端分页的，前端局部排序只能排当前
+  // 页，会把「最慢的一条」说成「本页最慢」。字段名走 dataIndex 传给后端。
+  { title: '时间', key: 'ts', dataIndex: 'ts', width: '11%', sorter: true, defaultSortOrder: 'descend' },
   { title: '路径', key: 'path', width: '13%' },
   { title: '通道', key: 'channel', width: '6%' },
   { title: '模型', key: 'model', width: '10%' },
@@ -806,8 +840,8 @@ const columns = [
   { title: '账号', key: 'account', width: '9%' },
   // 状态列带「流式」标记（从路径列挪来），宽度给足
   { title: '状态', key: 'status', width: '10%' },
-  { title: '耗时', key: 'ms', width: '8%', sorter: (a: any, b: any) => (a.ms || 0) - (b.ms || 0) },
-  { title: 'Token（总/入/出）', key: 'tokens', width: '9%', sorter: (a: any, b: any) => (a.total_tokens || 0) - (b.total_tokens || 0) },
+  { title: '耗时', key: 'ms', dataIndex: 'ms', width: '8%', sorter: true },
+  { title: 'Token（总/入/出）', key: 'tokens', dataIndex: 'total_tokens', width: '9%', sorter: true },
   { title: '扣费', key: 'points', width: '6%' },
   { title: '调用方', key: 'client', width: '10%' },
   { title: 'IP', key: 'ip', width: '8%' },
@@ -934,8 +968,22 @@ function openDetail(record: ReqLogRow) {
   detailOpen.value = true
 }
 
-function onTableChange(p: { current: number }) {
-  page.value = p.current
+// 服务端排序状态：默认时间倒序（日志最新在前）。排序在服务端作用于全窗口，
+// 翻页后仍是同一个全局顺序——「找最慢的一条」才真的找得到。
+const sortBy = ref('ts')
+const sortDir = ref<'asc' | 'desc'>('desc')
+
+function onTableChange(p: any, _filters: any, sorter: any) {
+  const s = Array.isArray(sorter) ? sorter[0] : sorter
+  if (s && s.order && s.field) {
+    sortBy.value = String(s.field)
+    sortDir.value = s.order === 'ascend' ? 'asc' : 'desc'
+  } else {
+    // 第三次点击取消排序：回到默认的时间倒序
+    sortBy.value = 'ts'
+    sortDir.value = 'desc'
+  }
+  page.value = p?.current ?? 1
   load()
 }
 
@@ -968,6 +1016,8 @@ async function load() {
       channel: channelParam(),
       limit: String(pageSize),
       offset: String((page.value - 1) * pageSize),
+      sort: sortBy.value,
+      order: sortDir.value,
     })
     // 区域视图（顶栏切换）：TRAE/Qoder 的日志按当前区域过滤
     const r = regionParam()
@@ -977,13 +1027,27 @@ async function load() {
     if (filterSession.value) params.set('session', filterSession.value)
     const { data: d } = await client.get('/reqlogs?' + params.toString())
     if (seq !== reqlogSeq) return // 旧条件的慢响应，作废
-    data.value = d
+    // 滚动窗口缩小时当前页码可能已越界（自动刷新尤甚）：服务端回空页，
+    // 页面却停在「共 N 条」的空表上。夹到最后一页再请求一次。
+    const totalPages = Math.max(1, Math.ceil((Number(d.total) || 0) / pageSize))
+    if (page.value > totalPages) {
+      page.value = totalPages
+      load()
+      return
+    }
+    // ts 只到毫秒，并发请求（尤其同一批工具调用）会撞行键。加序号拼一个
+    // 列表内唯一的 key——详情抽屉仍按 ts 取记录，只影响表格渲染身份。
+    data.value = {
+      ...d,
+      rows: (d.rows || []).map((r: ReqLogRow, i: number) => ({ ...r, rowKey: `${r.ts}-${i}` })),
+    }
     clearQuietError('reqlogs')
     loadError.value = ''
   } catch (e: any) {
+    if (seq !== reqlogSeq) return // 旧条件的慢失败不能盖到新结果的横幅
     // load() 挂在 useAutoRefresh 上：连续失败只弹第一次 + 顶横幅明示
     // （原实现没有 catch，失败变成游离 rejection 只留 console）
-    loadError.value = e?.response?.data?.error || '读取请求日志失败'
+    loadError.value = errText(e, '读取请求日志失败')
     quietError(message.error, 'reqlogs', loadError.value)
   } finally {
     // 序号守卫：旧条件的慢响应已在上面 return，不能顺带把新请求的 spinner 关掉
@@ -1013,7 +1077,8 @@ async function loadPoints() {
     clearQuietError('reqlogs-points')
     pointsError.value = ''
   } catch (e: any) {
-    pointsError.value = e?.response?.data?.error || '读取积分消费明细失败'
+    if (seq !== pointsSeq) return
+    pointsError.value = errText(e, '读取积分消费明细失败')
     quietError(message.error, 'reqlogs-points', pointsError.value)
   } finally {
     // 序号守卫：旧条件的慢响应已在上面 return，不能顺带把新请求的 spinner 关掉
@@ -1028,23 +1093,41 @@ async function loadSessions() {
     const params = new URLSearchParams({ days: String(days.value) })
     const ch = channelParam()
     if (ch) params.set('channel', ch)
+    // 区域视图与「网关请求」同口径（后端按账号库纠偏后过滤）
+    const r = regionParam()
+    if (r) params.set('region', r)
     const { data: d } = await client.get('/reqlogs/sessions?' + params.toString())
     if (seq !== sessionsSeq) return // 旧条件的慢响应，作废
     sessions.value = d
     clearQuietError('reqlogs-sessions')
     sessionsError.value = ''
   } catch (e: any) {
-    sessionsError.value = e?.response?.data?.error || '读取会话分组失败'
+    if (seq !== sessionsSeq) return
+    sessionsError.value = errText(e, '读取会话分组失败')
     quietError(message.error, 'reqlogs-sessions', sessionsError.value)
   } finally {
     if (seq === sessionsSeq) sessionsLoading.value = false
   }
 }
 
+// 用 watch 而不是 Tabs 的 @change：后者只在**用户点击**时触发，浏览器
+// 前进/后退把 URL 的 ?sub= 改掉时不会调——目标页签会停在上一次的空表上。
+watch(tab, (t) => { onTabChange(t) })
+
 function onTabChange(key: string | number) {
-  // 切到某个页签时才请求：三个接口打的是不同数据源，没必要一起加载
-  if (key === 'points' && !points.value) loadPoints()
-  if (key === 'sessions') loadSessions()
+  // 切页签时必须**重拉目标页签**，不只是「没数据才拉」：天数/通道/区域是
+  // 三个页签共享的筛选，在别的页签改过之后切回来，旧数据会和页头筛选
+  // 对不上（例如显示 7 天的行、页头写着 30 天）。三个接口各打各的数据源，
+  // 一次只拉当前页签，不会多打。
+  if (key === 'points') {
+    pointsPage.value = 1
+    loadPoints()
+  } else if (key === 'sessions') {
+    loadSessions()
+  } else {
+    page.value = 1
+    load()
+  }
 }
 
 function onPointsTableChange(p: { current: number }) {
@@ -1099,7 +1182,16 @@ watch(() => channelStore.current, () => {
 // 区域变更同样会改总条数，一并回第一页
 watch(() => regionStore.current, () => {
   page.value = 1
-  load()
+  // 只重拉当前页签：停在会话分组/积分明细时，原来这里仍去打网关日志，
+  // 目标页签反而是旧区域的数据
+  if (tab.value === 'points') {
+    pointsPage.value = 1
+    loadPoints()
+  } else if (tab.value === 'sessions') {
+    loadSessions()
+  } else {
+    load()
+  }
 })
 
 

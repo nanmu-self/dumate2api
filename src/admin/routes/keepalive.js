@@ -63,9 +63,12 @@ const routes = [
           minute: ka.minute,
           warn_hours: ka.warn_hours,
           running: ka.running,
-          // ISO 化：前端展示「下次运行 / 上次运行」直接格式化
-          next_run_at: ka.next_run_at ? new Date(ka.next_run_at).toISOString() : null,
-          last_run_at: ka.last_run_at ? new Date(ka.last_run_at).toISOString() : null,
+          // ISO 化：前端展示「下次运行 / 上次运行」直接格式化。
+          // P32：只认有限数值时间戳（`system.js` 同口径）——坏值若直接交给
+          // `new Date(x).toISOString()` 会抛 RangeError，让整条健康检查 500。
+          // 保留原来的「falsy → null」（0 / 空串照旧），只挡坏值。
+          next_run_at: ka.next_run_at && Number.isFinite(ka.next_run_at) ? new Date(ka.next_run_at).toISOString() : null,
+          last_run_at: ka.last_run_at && Number.isFinite(ka.last_run_at) ? new Date(ka.last_run_at).toISOString() : null,
           last_run_ok: last ? !last.aborted && !last.error : null,
           last_results: last && Array.isArray(last.results) ? last.results : [],
         },
@@ -114,6 +117,10 @@ const routes = [
     method: 'POST',
     path: '/run',
     handler: async ({ res }) => {
+      // 已有一轮在跑：再触发只会被 runOnce 静默跳过，不能回 started:true
+      if (keepalive.state && keepalive.state.running) {
+        return sendJSON(res, 200, { ok: false, started: false, skipped: 'already_running' });
+      }
       keepalive.runOnce('manual').then((r) => {
         if (r && r.skipped) console.log('[keepalive] 手动触发被跳过：', r.skipped);
       }).catch(() => { /* 轮内失败已落 last_result */ });

@@ -103,7 +103,7 @@
     >
       <a-form layout="vertical">
         <a-form-item label="通道">
-          <a-select v-model:value="form.channel" :options="channelOptions" />
+          <a-select v-model:value="form.channel" aria-label="通道" :options="channelOptions" />
           <div class="text-xs text-slate-500 mt-1">
             档位模型按该通道的模型表自动推导（有倍率的按倍率升序取前 3 档）。
             当前账号不可用时会在写入时报错，不会写入空配置。
@@ -112,6 +112,7 @@
         <a-form-item label="API Key">
           <a-select
             v-model:value="form.keyId"
+            aria-label="API Key"
             :options="keyOptions"
             allow-clear
             placeholder="从已登记的 Key 里选一把"
@@ -119,6 +120,7 @@
           />
           <a-input
             v-model:value="form.token"
+            aria-label="API Key Token"
             class="mt-2"
             placeholder="或直接填入 token"
           />
@@ -150,6 +152,7 @@
         </span>
       </div>
       <div v-if="previewError" class="text-xs text-red-500 mt-1">{{ previewError }}</div>
+      <div v-if="previewStale" class="text-xs text-amber-600 mt-1">{{ previewStale }}</div>
       <a-alert v-if="preview?.note" type="info" show-icon class="mt-2" :message="preview.note" />
       <div v-if="preview && preview.ops.length" class="diff-box mt-2">
         <div
@@ -176,13 +179,14 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue'
+import { onMounted, reactive, ref, watch } from 'vue'
 import { App as AntApp } from '@/components/antd'
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
 import { agentSetupApi, type SetupApplyResult, type SetupClient, type SetupPreviewResult } from '@/api/agentsetup'
 import { isAdmin } from '@/stores/auth'
 import { fmtInt } from '@/utils/format'
+import { errText } from '@/utils/errText'
 
 const { message } = AntApp.useApp()
 
@@ -203,6 +207,9 @@ const applyError = ref('')
 const preview = ref<SetupPreviewResult | null>(null)
 const previewing = ref(false)
 const previewError = ref('')
+// 参数变化后旧预览失效的说明：预览说「幂等」、随后换 Key 直接写入别的内容，
+// 是这套「预览=写入」不变量最容易破的地方
+const previewStale = ref('')
 const lastResult = ref<SetupApplyResult | null>(null)
 // 写入失败后，下方「最近一次写入」只剩历史价值——明确标出来防误读
 const lastResultStale = ref('')
@@ -211,6 +218,23 @@ const form = reactive({
   channel: 'dumate',
   keyId: undefined as number | undefined,
   token: '',
+})
+
+// 预览在途时改通道/换 Key：预览的响应属于旧参数，晚到不能冒充
+// 「当前参数的 diff」。seq 让在途响应直接作废，弹窗重开/换客户端同因。
+let previewSeq = 0
+
+// 通道或 token 变了，旧预览就不再是「将写入的内容」——清掉并说明，
+// 避免用户对着旧的「内容已一致」确认一个会改文件的写入。
+watch([() => form.channel, () => form.token], () => {
+  if (previewing.value) {
+    previewSeq++
+    previewing.value = false
+  }
+  if (!preview.value && !previewError.value) return
+  preview.value = null
+  previewError.value = ''
+  previewStale.value = '通道或 Key 已变更——刚才的预览已作废，请重新预览后再写入。'
 })
 
 // 与后端 apply 的通道白名单一致（通道 id 单一来源在 src/channels.js）
@@ -245,7 +269,7 @@ async function load() {
   } catch (e: any) {
     // 横幅常驻 + toast 一次性：只 toast 的话刷新后失败面消失，
     // 「没有探测到任何客户端」会被读成真没装
-    loadErr.value = e?.response?.data?.error || e?.message || '读取客户端状态失败'
+    loadErr.value = errText(e, '读取客户端状态失败')
     message.error(loadErr.value)
   } finally {
     loading.value = false
@@ -264,18 +288,24 @@ async function loadKeys() {
     keyLoadErr.value = ''
   } catch (e: any) {
     // Key 列表拉不到不影响手填 token，但空下拉不能冒充「还没有 Key」
-    keyLoadErr.value = e?.response?.data?.error || e?.message || '读取 Key 列表失败'
+    keyLoadErr.value = errText(e, '读取 Key 列表失败')
   } finally {
     keysLoaded.value = true
   }
 }
 
 function openApply(c: SetupClient) {
+  if (!isAdmin.value) return
   dlgClient.value = c
   applyError.value = ''
-  // 换了客户端，旧预览作废（别让上一份 diff 被当成这一份的真相）
+  // 换了客户端/重开弹窗，在途的旧预览作废
+  previewSeq++
+  previewing.value = false
+  // 换了客户端，旧预览作废（别让上一份 diff 被当成这一份的真相）；
+  // 「预览已作废」的提示是针对上一次那一份的，新弹窗没有预览，不该挂着
   preview.value = null
   previewError.value = ''
+  previewStale.value = ''
   // 默认用已有明文 Key 的第一把：鉴权强制后 nokey 必 401，默认值就该是能用的
   const first = keyOptions.value[0]
   form.keyId = first ? first.value : undefined
@@ -285,26 +315,43 @@ function openApply(c: SetupClient) {
 
 /** 只算差异、不写文件；与 apply 同一份后端计算 */
 async function doPreview() {
+  if (!isAdmin.value || previewing.value) return
   if (!dlgClient.value) return
+  const seq = ++previewSeq
+  const clientId = dlgClient.value.id
+  const channel = form.channel
+  const token = form.token.trim()
   previewing.value = true
   previewError.value = ''
+  previewStale.value = ''
+  const changed = () => !dlgOpen.value || dlgClient.value?.id !== clientId
+    || channel !== form.channel || token !== form.token.trim()
   try {
-    const { data } = await agentSetupApi.preview({
-      client: dlgClient.value.id,
-      channel: form.channel,
-      token: form.token.trim(),
-    })
+    const { data } = await agentSetupApi.preview({ client: clientId, channel, token })
+    if (seq !== previewSeq) return
+    if (changed()) {
+      preview.value = null
+      previewStale.value = '通道或 Key 已变更——刚才的预览已作废，请重新预览后再写入。'
+      return
+    }
     preview.value = data
     if (!data.ok) previewError.value = data.error || '预览失败'
   } catch (e: any) {
+    if (seq !== previewSeq) return
     preview.value = null
-    previewError.value = e?.response?.data?.error || '预览失败'
+    if (changed()) {
+      previewStale.value = '通道或 Key 已变更——刚才的预览已作废，请重新预览后再写入。'
+      return
+    }
+    previewError.value = errText(e, '预览失败')
   } finally {
-    previewing.value = false
+    // 旧请求的 finally 不能把新请求的 spinner 关掉
+    if (seq === previewSeq) previewing.value = false
   }
 }
 
 async function doApply() {
+  if (!isAdmin.value || saving.value) return
   if (!dlgClient.value) return
   applyError.value = ''
   // 参数变了，之前的预览就不再是「将写入的内容」
@@ -322,7 +369,7 @@ async function doApply() {
     dlgOpen.value = false
     await load()
   } catch (e: any) {
-    applyError.value = e?.response?.data?.error || '写入失败'
+    applyError.value = errText(e, '写入失败')
     // 写入失败时旧 lastResult 仍完整显示，会被当成刚才成功的结果
     lastResultStale.value = `刚才写入失败：${applyError.value}——以下是上次成功写入的记录，不是本次结果`
   } finally {
@@ -331,14 +378,14 @@ async function doApply() {
 }
 
 async function doRestore(c: SetupClient) {
-  if (restoringId.value) return
+  if (!isAdmin.value || restoringId.value) return
   restoringId.value = c.id
   try {
     const { data } = await agentSetupApi.restore(c.id)
     message.success(`${c.name} 已还原（来源：${data.restoredFrom}）`)
     await load()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '还原失败')
+    message.error(errText(e, '还原失败'))
   } finally {
     restoringId.value = ''
   }

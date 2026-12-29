@@ -12,6 +12,9 @@ const session = require('../../qoder/session');
 const login = require('../../qoder/login');
 const constants = require('../../qoder/constants');
 const qoder = require('../../qoder');
+const { safeDecode } = require('../qs');
+// 计费探针单飞（审计 2026-12-28，#64）：探针真实扣费，连点/脚本反复烧额度。
+let billingProbeInflight = false;
 
 /**
  * 管理端的上游读/写动作要用**新鲜** access token。
@@ -43,7 +46,7 @@ const routes = [
       // 幂等 + 每账号只试一次，所以重复调用没有代价。
       authStore.backfillPhone(session).catch(() => {});
 
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' || regionRaw === 'global' ? regionRaw : '');
       const all = authStore.list();
       const rows = region ? all.filter((a) => constants.normalizeRegion(a.region) === region) : all;
@@ -77,7 +80,7 @@ const routes = [
       const force = /[?&]refresh=1/.test(req.url || '');
       // 区域（页面区分两区模型表）：cn（缺省）/ global。取该区域的
       // 主账号；没有该区域账号时如实报错——不静默拿另一区的表顶上
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'global' || regionRaw === 'intl' ? 'global' : '';
       let pref;
       if (region) {
@@ -125,85 +128,79 @@ const routes = [
     method: 'GET',
     path: '/credits',
     handler: async ({ res, req }) => {
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' || regionRaw === 'global' ? regionRaw : '');
       let list = authStore.list();
       if (region) list = list.filter((a) => constants.normalizeRegion(a.region) === region);
       const proxyAgent = require('../../proxy-agent');
-      const rows = [];
-      for (const a of list) {
-        const raw = authStore.get(a.id);
-        // 出站代理（E 包收口补点）：额度/签到状态与对话同出口。配置非法
-        // 出错误行，不回退直连。
-        let agent = null;
-        try { agent = proxyAgent.getAgentFor(raw); } catch (e) {
-          rows.push({
+      // 并发闸 + 逐条兜底 + 整体 30s 截止（审计 2026-12-28，#64）：原先串行遍历
+      // 全账号、单条抛错整页 500、单条上游挂起整页无限期转圈。每号独立 try/catch。
+      const { mapLimit, deadline } = require('./bulk');
+      const dl = deadline(30000);
+      const errRow = (a, msg) => ({
+        id: a.id,
+        nickname: a.nickname || a.uid || `账号 ${a.id}`,
+        region: a.region,
+        planName: a.planName || '',
+        userQuota: null, addOnQuota: null, orgResourcePackage: null, isQuotaExceeded: null,
+        checkedIn: null, checkinPending: null, checkinNextAt: null,
+        lastCheckin: a.lastCheckin || null,
+        error: msg,
+        checkinError: msg,
+      });
+      const rows = await mapLimit(list, 4, async (a) => {
+        const r = await dl.bounded(async () => {
+          const raw = authStore.get(a.id);
+          // 出站代理（E 包收口补点）：额度/签到状态与对话同出口。配置非法
+          // 出错误行，不回退直连。
+          let agent = null;
+          try { agent = proxyAgent.getAgentFor(raw); } catch (e) {
+            return errRow(a, `出站代理配置错误: ${e.message}`);
+          }
+          // 管理端读接口不走聊天链路，拿的是落盘的 accessToken——过期不会
+          // 自动刷新，整页会变成「状态未查询」、签到也必然 401。一个账号只
+          // 换一次票（换票会轮换 refresh_token，拿旧对象重复换会失败）。
+          const fr = await fresh(raw);
+          if (fr.error) return errRow(a, fr.error);
+          const acc = fr.account;
+          const q = await session.fetchQuota(acc.accessToken, a.region, { agent });
+          // 订阅周期观察（P1-10）：fetchQuota 打的是 `/api/v2/quota/usage`，
+          // 它的响应体里若带周期边界（nextResetAt/expiresAt 一族）就顺手落盘。
+          // 失败不改状态——宁可这次不更新，也不因为一次网络抖动把周期清零。
+          try { require('../../qoder/period').observe(a.id, q.raw || q.data || null); }
+          catch (e) { /* 观察失败不影响额度结果 */ }
+          // 签到状态走**只读**的 /campaigns（不领取任何东西），与 TRAE 的
+          // checkedIn 同一口径。查失败给 null，不猜成「已签」或「未签」。
+          const ck = await session.checkinStatus(acc.accessToken, a.region, { agent });
+          return {
             id: a.id,
             nickname: a.nickname || a.uid || `账号 ${a.id}`,
             region: a.region,
             planName: a.planName || '',
-            userQuota: null, addOnQuota: null, orgResourcePackage: null, isQuotaExceeded: null,
-            checkedIn: null, checkinPending: null, checkinNextAt: null,
+            // 取不到时给 null，不补 0——0 会被读成「用完了」
+            userQuota: q.ok ? q.userQuota : null,
+            addOnQuota: q.ok ? q.addOnQuota : null,
+            // 团队共享额度池（团队号才有）。有效余额 = 套餐 + 可用共享池；
+            // cap=-1 表示不限量，界面按 unlimited 显示，不按数字比大小。
+            orgResourcePackage: q.ok ? q.orgResourcePackage : null,
+            isQuotaExceeded: q.ok ? q.isQuotaExceeded : null,
+            // null = 查不出来；true/false = 今日已签 / 未签
+            checkedIn: ck.ok ? ck.checkedIn : null,
+            /** 待领额度（还有 CLAIMABLE 的活动时） */
+            checkinPending: ck.ok ? ck.pending : null,
+            /** 下次可签时刻（活动 endAt，10:00 UTC+8 刷新） */
+            checkinNextAt: ck.ok ? ck.nextAt : null,
+            /** 上次签到时刻（本地记录；上游不提供） */
             lastCheckin: a.lastCheckin || null,
-            error: `出站代理配置错误: ${e.message}`,
-            checkinError: `出站代理配置错误: ${e.message}`,
-          });
-          continue;
-        }
-        // 管理端读接口不走聊天链路，拿的是落盘的 accessToken——过期不会
-        // 自动刷新，整页会变成「状态未查询」、签到也必然 401。一个账号只
-        // 换一次票（换票会轮换 refresh_token，拿旧对象重复换会失败）。
-        const fr = await fresh(raw);
-        if (fr.error) {
-          rows.push({
-            id: a.id,
-            nickname: a.nickname || a.uid || `账号 ${a.id}`,
-            region: a.region,
-            planName: a.planName || '',
-            userQuota: null, addOnQuota: null, orgResourcePackage: null, isQuotaExceeded: null,
-            checkedIn: null, checkinPending: null, checkinNextAt: null,
-            lastCheckin: a.lastCheckin || null,
-            error: fr.error,
-            checkinError: fr.error,
-          });
-          continue;
-        }
-        const acc = fr.account;
-        const q = await session.fetchQuota(acc.accessToken, a.region, { agent });
-        // 订阅周期观察（P1-10）：fetchQuota 打的是 `/api/v2/quota/usage`，
-        // 它的响应体里若带周期边界（nextResetAt/expiresAt 一族）就顺手落盘。
-        // 失败不改状态——宁可这次不更新，也不因为一次网络抖动把周期清零。
-        try { require('../../qoder/period').observe(a.id, q.raw || q.data || null); }
-        catch (e) { /* 观察失败不影响额度结果 */ }
-        // 签到状态走**只读**的 /campaigns（不领取任何东西），与 TRAE 的
-        // checkedIn 同一口径。查失败给 null，不猜成「已签」或「未签」。
-        const ck = await session.checkinStatus(acc.accessToken, a.region, { agent });
-        rows.push({
-          id: a.id,
-          nickname: a.nickname || a.uid || `账号 ${a.id}`,
-          region: a.region,
-          planName: a.planName || '',
-          // 取不到时给 null，不补 0——0 会被读成「用完了」
-          userQuota: q.ok ? q.userQuota : null,
-          addOnQuota: q.ok ? q.addOnQuota : null,
-          // 团队共享额度池（团队号才有）。有效余额 = 套餐 + 可用共享池；
-          // cap=-1 表示不限量，界面按 unlimited 显示，不按数字比大小。
-          orgResourcePackage: q.ok ? q.orgResourcePackage : null,
-          isQuotaExceeded: q.ok ? q.isQuotaExceeded : null,
-          // null = 查不出来；true/false = 今日已签 / 未签
-          checkedIn: ck.ok ? ck.checkedIn : null,
-          /** 待领额度（还有 CLAIMABLE 的活动时） */
-          checkinPending: ck.ok ? ck.pending : null,
-          /** 下次可签时刻（活动 endAt，10:00 UTC+8 刷新） */
-          checkinNextAt: ck.ok ? ck.nextAt : null,
-          /** 上次签到时刻（本地记录；上游不提供） */
-          lastCheckin: a.lastCheckin || null,
-          error: q.ok ? '' : (q.error || '查询失败'),
-          // 签到状态单独报：额度查得到、签到查不到时，界面不能把两者混成
-          // 一条「查询失败」，否则用户不知道自己点签到到底成没成。
-          checkinError: ck.ok ? '' : (ck.error || '签到状态查询失败'),
+            error: q.ok ? '' : (q.error || '查询失败'),
+            // 签到状态单独报：额度查得到、签到查不到时，界面不能把两者混成
+            // 一条「查询失败」，否则用户不知道自己点签到到底成没成。
+            checkinError: ck.ok ? '' : (ck.error || '签到状态查询失败'),
+          };
         });
-      }
+        if (r.ok) return r.value;
+        return errRow(a, r.timedOut ? '查询超时' : ((r.error && r.error.message) || '查询失败'));
+      });
       const known = rows.filter((r) => r.addOnQuota || r.userQuota);
       const sumAddOn = known.reduce((s, r) => s + ((r.addOnQuota && r.addOnQuota.remaining) || 0), 0);
       const sumUser = known.reduce((s, r) => s + ((r.userQuota && r.userQuota.remaining) || 0), 0);
@@ -329,7 +326,7 @@ const routes = [
       const credits = require('../../qoder/credits');
       // 区域过滤（2026-11-03）：行自带 region。「国内」视图包含缺失的历史行
       // （国际版上线前只有国内账号）；「国际」只看明确 intl 的行
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' || regionRaw === 'global' ? 'intl' : (regionRaw === 'cn' ? 'cn' : '');
       let rows = credits.creditRecords(limit);
       if (region === 'intl') rows = rows.filter((r) => r.region === 'intl');
@@ -440,7 +437,7 @@ const routes = [
     handler: async ({ req, res }) => {
       const days = Math.min(90, Math.max(1,
         parseInt((req.url.match(/[?&]days=(\d+)/) || [])[1] || '30', 10) || 30));
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' || regionRaw === 'global' ? regionRaw : '');
       const since = Date.now() - days * 86400000;
       const reqlog = require('../../reqlog');
@@ -596,10 +593,10 @@ const routes = [
     handler: async ({ req, res }) => {
       // 区域先解析（自动挑模型要按区域取表）：global 时选号限定国际账号——
       // 国际模型拿国内账号打必然失败，不让池子随机派
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'global' || regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' ? 'cn' : '');
       const credits = require('../../qoder/credits');
-      const modelRaw = decodeURIComponent(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || '')).replace(/^qoder\//, '').trim();
+      const modelRaw = safeDecode(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || '')).replace(/^qoder\//, '').trim();
       // 标称倍率从 model-info 的归一化行取（两种上游形状都已摊平）；
       // 表不可用时 expected 如实 null——探针仍然跑，只报实测值
       let expected = null;
@@ -627,6 +624,11 @@ const routes = [
           else if (Number.isFinite(hit.rate)) expected = hit.rate;
         }
       }
+      if (billingProbeInflight) {
+        return sendJSON(res, 409, { ok: false, error: '已有计费探针在跑，请稍候再试' });
+      }
+      billingProbeInflight = true;
+      try {
       const reqId = `billcheck_${Date.now().toString(36)}`;
       const startedAt = Date.now();
       try {
@@ -657,6 +659,9 @@ const routes = [
         elapsedMs: Date.now() - startedAt,
         note: 'ratio≈1 正常；≠1 不一定是改路由——错峰优惠与倍率元数据过期都会造成偏差，结合模型页的标称值人工判读。',
       });
+      } finally {
+        billingProbeInflight = false;
+      }
     },
   },
   {
@@ -665,17 +670,23 @@ const routes = [
     path: '/checkin',
     handler: async ({ res, body }) => {
       const id = body && body.id;
-      const list = id ? [authStore.get(id)].filter(Boolean) : authStore.findUsable();
+      // 批量签到按区域：国内/国际两套账号不通用，原实现会从国际视图签国内号
+      const regionRaw = String((body && body.region) || '').toLowerCase();
+      const region = regionRaw === 'cn' || regionRaw === 'intl' ? regionRaw : '';
+      const { regionOfAccount } = require('../../account-region');
+      const list = id
+        ? [authStore.get(id)].filter(Boolean)
+        : authStore.findUsable().filter((a) => !region || regionOfAccount('qoder', a) === region);
       if (!list.length) return sendJSON(res, 200, { ok: false, error: '没有可用账号' });
-      const results = [];
-      for (const a of list) {
-        try {
-          const r = await qoder.checkin(a);
-          results.push({ id: a.id, nickname: a.nickname || a.uid || '', ...r });
-        } catch (e) {
-          results.push({ id: a.id, nickname: a.nickname || '', ok: false, error: e.message });
-        }
-      }
+      // 并发闸 + 每条超时 + 整体 60s 截止（审计 2026-12-28，#62）：每号已独立
+      // try/catch，这里加并发上限与整体超时，避免账号多时串行拖到浏览器超时。
+      const { mapLimit, deadline } = require('./bulk');
+      const dl = deadline(60000);
+      const results = await mapLimit(list, 4, async (a) => {
+        const r = await dl.bounded(() => qoder.checkin(a));
+        if (r.ok) return { id: a.id, nickname: a.nickname || a.uid || '', ...r.value };
+        return { id: a.id, nickname: a.nickname || '', ok: false, error: r.timedOut ? '签到超时' : ((r.error && r.error.message) || '签到失败') };
+      });
       // 审计（Q4）：签到是真实消耗/获取积分的动作，成败都留痕
       const okCount = results.filter((r) => r.ok).length;
       try { require('../auth').audit('admin', 'qoder_checkin', id || 'all', `${okCount}/${results.length}`); } catch (e) { /* 审计失败不影响结果 */ }
@@ -742,7 +753,7 @@ const routes = [
     path: '/output-probes',
     handler: async ({ res, req }) => {
       const probe = require('../../qoder/output-probe');
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw ? constants.normalizeRegion(regionRaw === 'intl' ? 'global' : regionRaw) : '';
       const doc = probe.loadProbes();
       const rows = Object.entries(doc)
@@ -890,7 +901,7 @@ const routes = [
       const withinMs = days * 86400000;
       // 区域过滤（2026-11-03）：批次账本按账号回查区域——国际视图不该
       // 带出国内账号的批次（账号已删的旧批次按国内算，与历史口径一致）
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' || regionRaw === 'global' ? 'intl' : (regionRaw === 'cn' ? 'cn' : '');
       const accountRegion = new Map();
       if (region) {
@@ -1019,7 +1030,7 @@ const routes = [
     path: '/dashboard',
     handler: async ({ res, req }) => {
       // 区域过滤（2026-11-03）：国内/国际独立视图
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' || regionRaw === 'global' ? regionRaw : '');
       const all = authStore.list().filter((a) => !region || constants.normalizeRegion(a.region) === region);
       const now = Date.now();
@@ -1065,7 +1076,7 @@ const routes = [
     path: '/model-locks',
     handler: async ({ res, req }) => {
       const locks = require('../../qoder/model-locks');
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'global' : (regionRaw === 'cn' || regionRaw === 'global' ? regionRaw : '');
       let list = authStore.list();
       if (region) list = list.filter((a) => constants.normalizeRegion(a.region) === region);

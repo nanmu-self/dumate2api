@@ -195,6 +195,8 @@ export interface QwLogin {
   }
   ready: boolean
   wasm: string | null
+  /** 账号池列表（换指纹按钮取首个账号的 id 用） */
+  accounts?: Array<{ id: string | number; name: string }>
 }
 
 /** 积分逐笔记录（来自归因历史） */
@@ -250,7 +252,6 @@ export interface QwAccount {
   /** refresh token 尾 6 位，供人工核对是哪个账号。全量不外传 */
   refreshTail: string
   wallets: {
-    daily: number | null
     monthly: number | null
     longterm: number | null
     total: number | null
@@ -284,6 +285,8 @@ export interface QwLoginSession {
   nonce: string
   machineId: string
   hint: string
+  /** startFlow 失败时后端回 200 + {ok:false,error}（url/nonce 为空） */
+  error?: string
 }
 
 /** 轮询取票的返回 */
@@ -326,9 +329,10 @@ export interface QwBillingCheck {
 }
 
 export const qwenworkApi = {
-  /** 计费自检探针：发一个小请求，报实测成本（消耗真实额度，量级极小） */
+  /** 计费自检探针：发一个小请求，报实测成本（消耗真实额度，量级极小）。
+   *  POST（审计 2026-12-28）：GET 会被跨站导航/预取反复触发而真实扣费。 */
   billingCheck: (model: string) =>
-    client.get<QwBillingCheck>(`/qwenwork/billing-check?model=${encodeURIComponent(model)}`, { timeout: 120000 }),
+    client.post<QwBillingCheck>('/qwenwork/billing-check', { model }, { timeout: 120000 }),
   credits: () => client.get<QwCredits>('/qwenwork/credits'),
   daily: (days = 14) => client.get<{ days: number; rows: QwDailyRow[] }>(`/qwenwork/credits/daily?days=${days}`),
   models: () => client.get<{ models: QwModel[]; error: string }>('/qwenwork/models'),

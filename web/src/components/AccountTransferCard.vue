@@ -27,7 +27,7 @@
       </span>
     </div>
     <a-alert v-if="sumErr" type="error" show-icon class="mb-3" :message="sumErr"
-      description="账号概览读取失败：上面的「共 0 个」不可信（不代表真没号），导出按钮仍可用。" />
+      description="账号概览读取失败：上面的「共 0 个」不可信（不代表真没号）；账号数未知时导出按钮禁用，请点刷新重试。" />
 
     <a-alert type="warning" show-icon class="mb-3">
       <template #message>导出文件含账号明文凭证（cookie / refresh token）</template>
@@ -134,12 +134,16 @@
         <div class="text-xs text-slate-400 mt-2">
           刻意不搬：<code>{{ excluded.join(' / ') }}</code>——{{ excludedNote }}
         </div>
+        <div v-if="fieldsErr" class="text-xs text-red-500 mt-1">
+          字段白名单读取失败：{{ fieldsErr }}（不影响导出/导入，白名单以服务端为准）
+        </div>
       </a-collapse-panel>
     </a-collapse>
   </a-modal>
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { computed, ref } from 'vue'
 import { App } from '@/components/antd'
 import { accountTransferApi } from '@/api/accounttransfer'
@@ -169,6 +173,8 @@ const importResult = ref<TransferImportResult | null>(null)
 const err = ref('')
 // 概览读取失败标记：数字不可信时如实说明，别让「共 0 个」被读成真没号
 const sumErr = ref('')
+// 字段白名单读取失败标记
+const fieldsErr = ref('')
 
 const channel = computed(() => channelStore.current)
 const currentLabel = computed(() => channelLabel(channel.value))
@@ -186,6 +192,9 @@ const regionOptions = [
 function openModal() {
   open.value = true
   err.value = ''
+  // 上一轮导入的成功结果是那一次的事实，重新打开时先清掉——否则它挂在
+  // 弹窗里，像这次导入已经发生
+  importResult.value = null
   // 每次打开都刷新概览：账号数是在别的操作里变的（加号 / 删号 / 签到），
   // 用挂载时那一份会把「导出 N 个」显示成旧值。
   loadSummary()
@@ -200,7 +209,7 @@ async function loadSummary() {
   } catch (e: any) {
     // 概览失败若静默，弹窗会显示「共 0 个账号」且导出按钮全禁——像没号可用。
     // 保留可导出能力，但横幅说明数字不可信
-    sumErr.value = e?.response?.data?.error || e?.message || '读取账号概览失败'
+    sumErr.value = errText(e, '读取账号概览失败')
   }
 }
 
@@ -210,10 +219,15 @@ async function loadFields() {
     fieldRows.value = data.channels || []
     excluded.value = data.excluded || []
     excludedNote.value = data.excludedNote || ''
-  } catch (e) { /* 同上 */ }
+    fieldsErr.value = ''
+  } catch (e: any) {
+    // 失败要留痕：面板空着分不出「后端真的没有字段」与「读取失败」
+    fieldsErr.value = errText(e, '字段白名单读取失败')
+  }
 }
 
 async function doExport(ch: string) {
+  if (exporting.value) return
   exporting.value = ch || '__all__'
   err.value = ''
   try {
@@ -226,7 +240,7 @@ async function doExport(ch: string) {
     if (!n) message.warning('没有可导出的账号')
     else message.success(`已导出 ${n} 个账号（文件含明文凭证，按密码级保管）`)
   } catch (e: any) {
-    const msg = e?.response?.data?.error || e?.message || '导出失败'
+    const msg = errText(e, '导出失败')
     err.value = msg
     message.error(msg)
   } finally {
@@ -284,9 +298,11 @@ async function onFile(file: File) {
       modal.confirm({
         title: importMode.value === 'overwrite' ? '确认覆盖导入账号？' : '确认导入账号？',
         content: `通道：${fileChannels.join('、')} · 区域：${opts.region || '不限'} · 记录数：${countText}`
+          // 按业务键（搭子 BDUSS 尾号 / 直连 uid+区域）匹配，不是按本地 id——
+      // 导入会重新分配 id，说「同 id」会让人以为覆盖范围和实际不一致
           + (importMode.value === 'overwrite'
-            ? '。覆盖模式会用文件里的凭据字段改写同 id 的现有账号，操作不可撤销。'
-            : '。同 id 的现有账号会被跳过。'),
+            ? '。覆盖模式会用文件里的凭据字段改写同一业务键（BDUSS 尾号 / uid+区域）的现有账号，操作不可撤销。'
+            : '。同一业务键（BDUSS 尾号 / uid+区域）的现有账号会被跳过。'),
         okText: importMode.value === 'overwrite' ? '确认覆盖' : '确认导入',
         okType: importMode.value === 'overwrite' ? 'danger' : 'primary',
         cancelText: '取消',
@@ -304,7 +320,7 @@ async function onFile(file: File) {
     await loadSummary()
     emit('imported')
   } catch (e: any) {
-    const msg = e?.response?.data?.error || e?.message || '导入失败'
+    const msg = errText(e, '导入失败')
     err.value = msg
     message.error(msg)
   } finally {

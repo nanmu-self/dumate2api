@@ -6,6 +6,7 @@
      用户看到 160768 这种数字时能立刻明白是哪个模型拖下来的，并自己改勾选。
 -->
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import { ref, computed, h } from 'vue'
 import { App } from '@/components/antd'
@@ -29,6 +30,8 @@ const applying = ref(false)
 const opening = ref(false)
 const applyResult = ref<CcApplyResult | null>(null)
 const openResult = ref<CcOpenResult | null>(null)
+// 预览生成失败的原因：失败与「还没选通道」是两件事，空态文案要分开
+const loadErr = ref('')
 
 const models = computed(() => data.value?.all_models || [])
 const derived = computed(() => data.value?.derived || null)
@@ -47,9 +50,16 @@ const srcLabel = (s: string) =>
     统一走 fmtInt（口径与全站一致），空值出 '—' */
 const fmt = fmtInt
 
+// 领号判废：快速勾选模型 / 切通道会并发预览，旧响应晚到会把新选择
+// 的配置覆盖掉——用户确认的是旧文本，导入的却是新 picked。
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   openResult.value = null
+  applyResult.value = null
+  // 切通道/应用后，上一次写入的结果不再适用——留着会让人以为新通道也写成功了
+  loadErr.value = ''
   // 请求在途时旧通道/旧应用的配置文本不能继续可见可点——
   // 此时 picked 已清空，用旧文本去导入会写错东西
   data.value = null
@@ -60,12 +70,16 @@ async function load() {
       models: picked.value,
       token: token.value.trim() || undefined,
     })
+    if (seq !== loadSeq) return // 更新的预览已发出，旧结果作废
     data.value = d
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '生成失败')
+    if (seq !== loadSeq) return
+    // 失败要留痕：空态说「选择通道后生成配置」会把读取失败读成「没选通道」
+    loadErr.value = errText(e, '生成失败')
+    message.error(loadErr.value)
     data.value = null
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -78,6 +92,10 @@ async function openInCcSwitch() {
     message.warning('先选择通道生成配置')
     return
   }
+  if (opening.value) return
+  // 在途快照：await 期间用户可能切通道/改勾选/换 Key（load() 会清掉
+  // openResult），晚到的旧响应不能作为当前配置的「已唤起」结果展示
+  const snap = `${channel.value}|${app.value}|${picked.value.join(',')}|${token.value.trim()}`
   opening.value = true
   try {
     const res = await ccswitchApi.open({
@@ -88,7 +106,9 @@ async function openInCcSwitch() {
     })
     const r = res.data
     if (r.ok) {
-      openResult.value = r
+      if (snap === `${channel.value}|${app.value}|${picked.value.join(',')}|${token.value.trim()}`) {
+        openResult.value = r
+      }
       message.success(
         r.running
           ? `已唤起 cc-switch，请在它弹出的「确认导入」框中查看并确认：${r.name}`
@@ -99,7 +119,7 @@ async function openInCcSwitch() {
       message.error(r.error || '唤起 cc-switch 失败')
     }
   } catch (e: any) {
-    message.error(e?.response?.data?.error || e?.message || '唤起失败')
+    message.error(errText(e, '唤起失败'))
   } finally {
     opening.value = false
   }
@@ -193,7 +213,11 @@ async function applyToCcSwitch() {
     message.warning('先选择通道生成配置')
     return
   }
+  if (applying.value) return
   if (!(await confirmApply())) return
+  // 确认框关闭后、请求在途期间用户仍可能改通道/勾选（load() 会清掉
+  // applyResult）——晚到的旧写入结果不能挂到新配置下面
+  const snap = `${channel.value}|${app.value}|${picked.value.join(',')}|${token.value.trim()}`
   applying.value = true
   try {
     const res = await ccswitchApi.apply({
@@ -205,7 +229,9 @@ async function applyToCcSwitch() {
     })
     const r = res.data
     if (r.ok) {
-      applyResult.value = r
+      if (snap === `${channel.value}|${app.value}|${picked.value.join(',')}|${token.value.trim()}`) {
+        applyResult.value = r
+      }
       if (r.need_manual_restart) {
         // 在运行时写库：它内存里没有这条记录，重启才可见（不替用户关它）
         message.warning(`已写入 ${r.name}。cc-switch 正在运行，它只在启动时读库——重启一次就能在列表里看到。`, 8)
@@ -216,7 +242,7 @@ async function applyToCcSwitch() {
       message.error(r.error || r.message || '写入失败')
     }
   } catch (e: any) {
-    message.error(e?.response?.data?.error || e?.message || '写入失败')
+    message.error(errText(e, '写入失败'))
   } finally {
     applying.value = false
   }
@@ -259,7 +285,7 @@ defineExpose({ openDialog })
         </div>
         <div class="cc-field">
           <span class="cc-field-label">API Key</span>
-          <a-input v-model:value="token" size="small" aria-label="API Key" placeholder="网关未开鉴权可留空" style="width: 220px" @blur="load" />
+          <a-input v-model:value="token" size="small" aria-label="API Key" placeholder="网关已强制鉴权，留空会写入 nokey（401）" style="width: 220px" @blur="load" />
         </div>
       </a-space>
     </div>
@@ -426,6 +452,7 @@ defineExpose({ openDialog })
           <a-textarea :value="configText" aria-label="生成的接入配置" readonly :rows="12" class="cc-code" />
         </details>
       </div>
+      <a-empty v-else-if="loadErr" :description="`生成配置失败：${loadErr}`" />
       <a-empty v-else description="选择通道后生成配置" />
     </a-spin>
   </a-modal>

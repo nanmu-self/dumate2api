@@ -25,11 +25,11 @@
         <a-input v-model:value="keyword" size="small" aria-label="日志关键字筛选" allow-clear placeholder="关键字" style="width: 200px" />
         <!-- 小尺寸 a-switch 不渲染 checked-children 文字（CLAUDE.md 纪律），
              跟随/暂停两个态外观一样，必须把状态写在外部标签上 -->
-        <label class="flex items-center gap-1.5 cursor-pointer" title="开启：新日志到达自动滚动到底部；关闭：暂停滚动，方便翻历史">
+        <label class="flex items-center gap-1.5 cursor-pointer" title="开启：实时接收新日志并滚动到底部；关闭：断开 SSE 暂停接收（恢复后重连，并回放最近 500 行缓冲）">
           <span class="text-xs whitespace-nowrap" :class="follow ? 'text-cyan-600 dark:text-cyan-400' : 'text-slate-500'">
-            {{ follow ? '跟随中' : '已暂停' }}
+            {{ follow ? '实时接收中' : '已暂停接收' }}
           </span>
-          <a-switch v-model:checked="follow" size="small" aria-label="自动滚动到最新日志" />
+          <a-switch v-model:checked="follow" size="small" aria-label="实时接收日志" />
         </label>
         <a-tag :color="connected ? 'green' : 'default'">{{ connected ? 'SSE 已连接' : 'SSE 未连接' }}</a-tag>
         <span class="text-xs text-slate-400">
@@ -77,8 +77,10 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import TableDensitySwitch from '@/components/TableDensitySwitch.vue'
+import LabSelect from '@/components/LabSelect.vue'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { App } from '@/components/antd'
 import PageHeader from '@/components/PageHeader.vue'
@@ -88,7 +90,16 @@ import { fmtTime } from '@/utils/format'
 
 const { message } = App.useApp()
 const rows = ref<ServerLogRow[]>([])
-const byChannel = ref<Record<string, number>>({})
+// 频道计数对**可见行**现算：后端 byChannel 是原始行计数（含被 stripTs
+// 过滤掉的空行），与 visibleRows.length 口径不一致，空行存在时三频道之和
+// 会大于显示的总行数
+const byChannel = computed(() => {
+  const c: Record<string, number> = { chat: 0, task: 0, sys: 0 }
+  for (const r of visibleRows.value) {
+    if (r.ch in c) c[r.ch]++
+  }
+  return c
+})
 const capacity = ref(0)
 const loading = ref(false)
 const channel = ref('')
@@ -147,10 +158,9 @@ async function load() {
     const { data } = await logsApi.list({ level: level.value, keyword: keyword.value, channel: channel.value, limit: 500 })
     if (seq !== logSeq) return // 旧筛选的慢响应，作废
     rows.value = data.rows
-    byChannel.value = data.byChannel || {}
     capacity.value = data.capacity
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '读取日志失败')
+    if (seq === logSeq) message.error(errText(e, '读取日志失败'))
   } finally {
     // 序号守卫：旧筛选的慢响应已在上面 return，不能顺带把新请求的 spinner 关掉
     if (seq === logSeq) loading.value = false
@@ -163,21 +173,32 @@ function connect() {
   source = null
   connected.value = false
   if (!follow.value) return
+  // 判废：断流重连期间若又触发 connect()/切筛选/关跟随，旧连接的
+  // onopen/onmessage 不能再写页面状态（尤其不能把「SSE 已连接」挂到
+  // 已暂停的开关上，或把旧频道的日志补进新视图）
   try {
-    source = new EventSource(logsApi.streamUrl(level.value, keyword.value, channel.value))
-    source.onopen = () => { connected.value = true; retryDelay = 2000 }
-    source.onerror = () => {
+    const src = new EventSource(logsApi.streamUrl(level.value, keyword.value, channel.value))
+    const isCurrent = () => follow.value && source === src
+    source = src
+    src.onopen = () => {
+      if (!isCurrent()) { src.close(); return }
+      connected.value = true
+      retryDelay = 2000
+    }
+    src.onerror = () => {
+      if (!isCurrent()) return
       connected.value = false
       // 瞬断（服务重启/网络抖动）浏览器原生会自动重连，不抢它的活；
       // 只有 readyState 到 CLOSED 的致命失败（会话过期/端点变更——原生
       // 遇 4xx 停止重试）才自己退避重连，否则流会永远死在「未连接」上。
       // 重试判据读的是当前 source：期间若筛选变化已重开新连接，则不再补发。
-      if (source && source.readyState === EventSource.CLOSED) {
+      if (src.readyState === EventSource.CLOSED) {
         retryTimer = setTimeout(() => { retryTimer = null; connect() }, retryDelay)
         retryDelay = Math.min(retryDelay * 2, 15000)
       }
     }
-    source.onmessage = (ev) => {
+    src.onmessage = (ev) => {
+      if (!isCurrent()) return
       try {
         const e = JSON.parse(ev.data) as ServerLogRow
         // SSE 帧按 seq 递增到达是常态（归档回放/重连补帧才会插队）。
@@ -196,11 +217,13 @@ function connect() {
       } catch { /* 非法帧跳过 */ }
     }
   } catch (e: any) {
-    message.error(e?.message || 'SSE 连接失败')
+    message.error(errText(e, 'SSE 连接失败'))
   }
 }
 
-watch([channel, level, follow], () => { load(); connect() })
+// 频道/级别变化要重拉列表 + 重连；「跟随」只影响 SSE 连接，不必重拉整表
+watch([channel, level], () => { load(); connect() })
+watch(follow, () => { connect() })
 // 关键字防抖：它在 watch 原始写法里是逐键触发——每敲一键就断流重连 SSE
 // 并全量拉一次 500 行，打一个词表格闪好几次。channel/level 是下拉离散
 // 值不会连发，keyword 是连续输入，只给它加 400ms 防抖

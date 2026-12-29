@@ -3,10 +3,12 @@ const http = require('http');
 const discovery = require('../../discovery');
 const launcher = require('../../upstream-launcher');
 const livecfg = require('../../livecfg');
+const { safeDecode } = require('../qs');
 
-// 要观察的网关端口。默认 9080（稳定版），开发实例通过 DUMATE_ADMIN_GATEWAY_PORT
-// 指向 9082——管理端与网关是两个独立进程，各自监听不同端口，不能让管理端
-// 写死去看 9080，否则开发实例会显示稳定版的数字。
+// 要观察的网关端口。默认 9080（对外网关，2026-11 端口统一后只有这一套），
+// 并行跑第二个实例时通过 DUMATE_ADMIN_GATEWAY_PORT 指过去——管理端与网关是
+// 两个独立进程，各自监听不同端口，不能让管理端写死去看 9080，
+// 否则并行实例会显示另一套实例的数字。
 const PROXY_PORT = parseInt(
   process.env.DUMATE_ADMIN_GATEWAY_PORT || process.env.DUMATE2API_PORT || '9080',
   10,
@@ -60,7 +62,7 @@ async function discoveryTrail() {
 function regionOf(url) {
   const m = String(url || '').match(/[?&]region=([^&]*)/);
   if (!m) return '';
-  const raw = decodeURIComponent(m[1]).toLowerCase();
+  const raw = safeDecode(m[1]).toLowerCase();
   if (raw === 'cn') return 'cn';
   if (raw === 'intl' || raw === 'global') return 'intl';
   return '';
@@ -146,6 +148,13 @@ const routes = [
         gateway: {
           port: PROXY_PORT,
           online: proxy.ok,
+          // 数据面是否被全站暂停（P37）：以网关 /health 的 gatewayPaused 为准
+          // （同一份热配置，网关每请求现读）。网关不在线时给 null——没有数据面
+          // 可谈暂停；也不在管理端自己解析配置文件，两边 DUMATE_ADMIN_DATA 配错
+          // 时那会把网关的实际行为说反。
+          paused: proxy.ok && proxy.data && typeof proxy.data.gatewayPaused === 'boolean'
+            ? proxy.data.gatewayPaused
+            : null,
           upstream_port: upstreamPort,
           upstream_managed: upstreamManaged,
           source,
@@ -353,10 +362,15 @@ const routes = [
     },
   },
   {
-    // 通道级风控参数（P1-9）。返回**当前生效值 + 来源**，而不只是面板里填的
-    // 数字：同一个旋钮有 env、面板、内置默认三个来源，界面上看不到「到底谁
-    // 在生效」时，改面板没效果就无从归因（本项目一贯的判据：每个事实必须可
-    // 观测）。解析单一实现是 src/throttle.js。
+    // 通道级风控参数（P1-9，P1-1 起含搭子）。返回**当前生效值 + 来源**，而不只是
+    // 面板里填的数字：同一个旋钮有 env、面板、内置默认三个来源，界面上看不到
+    // 「到底谁在生效」时，改面板没效果就无从归因（本项目一贯的判据：每个事实
+    // 必须可观测）。解析单一实现是 src/throttle.js。
+    //
+    // 旋钮**按通道声明可用性**（throttle.KNOBS_BY_CHANNEL）：搭子没有 retryMax
+    // （链路里没有播报修复）。界面要照 `knobs[].supported` 渲染，不能自己写死
+    // 三列——否则「界面能填、后端不消费」的假旋钮又回来了。表头文案与通道
+    // 提示也从这里给（knobLabels / knobHint），别硬编码进 Vue。
     method: 'GET',
     path: '/throttle',
     handler: ({ res }) => {
@@ -370,6 +384,16 @@ const routes = [
         minIntervalMs: 0,
         retryMax: Number(repair.DEFAULT_REPAIR_MAX) || 0,
       };
+      // 文案的单一来源：表头与通道提示。前端只兜底，不在 Vue 里另写一份口径。
+      const KNOB_LABELS = {
+        inflightMax: '在途并发帽（每账号）',
+        minIntervalMs: '账号最小间隔（ms）',
+        retryMax: '短故障重试次数',
+      };
+      const KNOB_HINT = {
+        dumate: '搭子走网页凭证池：间隔只约束新会话首轮，换号重试不受限；'
+          + '本通道无短故障重试（链路里没有播报修复）',
+      };
       // 内联图片上限（P1-6）也放这个响应里：同一份 livecfg、同一个页面，
       // 多开一个端点只是多一次往返，而「风控」在界面上是一件事。
       const imageBudget = require('../../image-budget');
@@ -379,6 +403,9 @@ const routes = [
         throttleMaxMs: throttle.throttleMaxMs(),
         throttleMaxMsEnv: 'DUMATE_THROTTLE_MAX_MS',
         fallback: FALLBACK,
+        knobs: throttle.KNOBS,
+        knobLabels: KNOB_LABELS,
+        knobHint: KNOB_HINT,
         imageBudget: {
           ...imageBudget.limits(),
           panel: livecfg.Load().imageBudget || { maxBytes: 0, maxTotalBytes: 0, maxEdge: 0 },
@@ -392,11 +419,31 @@ const routes = [
           cache: imageBudget.cacheStats(),
         },
         channels: throttle.all().map((row) => {
-          const knobs = {};
-          for (const [k, v] of Object.entries(row.knobs)) {
-            knobs[k] = { ...v, fallback: FALLBACK[k], effective: v.value == null ? FALLBACK[k] : v.value };
-          }
-          return { channel: row.channel, label: channelsMod.label(row.channel), knobs };
+          // `knobs` 是**数组主形状**（前端照它渲染表头与 supported；顺序即
+          // throttle.KNOBS 顺序）。`byName` 是给只想按名取值的调用方的便捷映射，
+          // 与数组里是同一批对象，不会漂移。
+          const knobs = throttle.KNOBS.map((k) => {
+            const v = row.knobs[k];
+            const supported = v.supported !== false;
+            return {
+              ...v,
+              name: k,
+              supported,
+              fallback: FALLBACK[k],
+              // 不支持的旋钮**不报生效值**：给它一个数字（哪怕是 fallback）就等于
+              // 宣称「这个值在生效」，而消费点根本不存在——那正是本仓最忌的
+              // 静默不一致。界面按 supported 渲染成「—」。
+              effective: supported ? (v.value == null ? FALLBACK[k] : v.value) : null,
+            };
+          });
+          const byName = Object.fromEntries(knobs.map((it) => [it.name, it]));
+          return {
+            channel: row.channel,
+            label: channelsMod.label(row.channel),
+            knobs,
+            byName,
+            hint: KNOB_HINT[row.channel] || '',
+          };
         }),
       });
     },
@@ -416,11 +463,16 @@ const routes = [
     },
   },
   {
-    // 通道级人工恢复（P1-9 的「提供人工恢复入口」）：只 revive 该通道前缀的
-    // 账号，不动其它通道的状态。省略 channel = 全池（等价 /pool-revive-all）。
+    // 通道级人工恢复（P1-9 的「提供人工恢复入口」）：只 revive 该通道的账号，
+    // 不动其它通道的状态。省略 channel = 全池（等价 /pool-revive-all）。
     //
-    // 为什么按通道分：四通道共用一台池，但故障原因是各自上游给的——Qoder
+    // 为什么按通道分：五通道共用一台池，但故障原因是各自上游给的——Qoder
     // 排队被放大成熔断时，没有理由顺手把 TRAE 的凭证失效状态一起复位。
+    //
+    // uid 键位**两套**（见 src/channel-pool.js）：直连四通道是 `${channel}:${id}`，
+    // 网页池（搭子）账号是**裸数字 id**。所以 dumate 不能按 `${channel}:` 前缀
+    // 过滤（那样永远匹配 0 行、界面显示「已复位 0 个」而实际什么都没做）——
+    // 它按「不属于任何已知直连通道前缀」过滤，响应里的 scope 如实说明用了哪种匹配。
     method: 'POST',
     path: '/pool-revive',
     handler: ({ res, body }) => {
@@ -435,18 +487,22 @@ const routes = [
       }
       const { pool } = require('../../pool');
       const rows = pool.snapshot() || [];
-      // uid 键位见 src/channel-pool.js：直连通道是 `${channel}:${id}`，
-      // 网页池是裸数字。按前缀过滤就是按通道过滤。
-      const mine = raw ? rows.filter((r) => String(r.id || '').startsWith(`${raw}:`)) : rows;
+      // 网页池账号 = **裸数字 id**，所以「不属于任何已知直连通道前缀」即它。
+      // 已知前缀取自 throttle.CHANNELS（含本行以外的通道），加通道不会漏。
+      const otherPrefixes = throttle.CHANNELS.filter((c) => c !== raw).map((c) => `${c}:`);
+      const isWebPool = (r) => !otherPrefixes.some((p) => String(r.id || '').startsWith(p));
+      const mine = !raw ? rows : raw === 'dumate' ? rows.filter(isWebPool)
+        : rows.filter((r) => String(r.id || '').startsWith(`${raw}:`));
+      const scope = !raw ? 'all' : (raw === 'dumate' ? 'web-pool' : `prefix:${raw}:`);
       const sick = mine.filter((r) => r.state !== 'healthy');
       const revived = [];
       for (const r of sick) {
         try { pool.revive(String(r.id)); revived.push({ id: r.id, uid: r.uid || String(r.id) }); } catch (e) { /* 单个失败不影响其余 */ }
       }
-      const scope = raw || 'all';
-      require('../../admin/auth').audit('admin', 'pool_revive', scope, `${revived.length}/${sick.length} 复位`);
+      require('../../admin/auth').audit('admin', 'pool_revive', raw || 'all', `${revived.length}/${sick.length} 复位`);
       return require('../router').sendJSON(res, 200, {
         ok: true, channel: raw || '', label: raw ? channelsMod.label(raw) : '全部通道',
+        scope,
         revived: revived.length, sick: sick.length, total: mine.length, detail: revived,
       });
     },
@@ -482,18 +538,54 @@ const routes = [
     // 配置备份导出（2026-11-07 清单项 14）：**配置类**文件合并成单 JSON 下载；
     // 账本（requests/credits 等，最大的 11MB+）不进包，只给行数清单——
     // 备份的目的是「换机/重装时把配置带走」，账本要整目录拷贝。
-    method: 'GET',
+    //
+    // **安全口径（审计 2026-12-28，admin-verified #82）**：
+    //   1. 改成 **POST**——GET 会被跨站顶层导航 / 预取触发，且此前对 viewer 放行；
+    //   2. handler 内显式 **admin-only**（router 只拦非 GET，GET 不拦；改 POST 后
+    //      虽已被 router 拦，这里仍再判一次，避免日后 route 加 write 白名单时漏掉）；
+    //   3. 每次导出**落审计**（此前无任何痕迹）；
+    //   4. 默认**输出脱敏**：keys.json 的 plain（明文 API key）与 admin-users.json
+    //      的 hash（口令哈希）替换成占位符；确需可恢复的完整备份时由请求体
+    //      `{ includeSecrets: true }` 显式索取（迁移场景，仍限 admin）。脱敏后的
+    //      包仍能恢复大部分配置，但不含可用的明文 key / 口令哈希。
+    method: 'POST',
     path: '/backup',
-    handler: async ({ res }) => {
+    handler: async ({ res, body, user }) => {
+      // admin 闸门：不被 router 的「非 GET 即 admin」默认规则兜底，显式判一次
+      if (!(user && user.role === 'admin')) {
+        return require('../router').sendJSON(res, 403, { error: 'admin_only' });
+      }
+      const includeSecrets = !!(body && body.includeSecrets === true);
       const fs = require('fs');
       const path = require('path');
       const { DATA_DIR } = require('../store');
-      const CONFIG_FILES = ['model-map.json', 'keepalive.json', 'notify.json', 'keys.json', 'hot-config.json', 'admin-users.json'];
+      // livecfg.json 是真正的运行期热配置（throttle / imageBudget / hiddenModels /
+// recordClientInfo / retention）。旧的 hot-config.json 在本仓库没有任何
+// 读取方，留着只会在备份里带出一份永远不生效的文件；仍保留它以便恢复旧备份。
+      const CONFIG_FILES = ['model-map.json', 'keepalive.json', 'notify.json', 'keys.json', 'livecfg.json', 'hot-config.json', 'admin-users.json'];
+      const REDACTED = '(已脱敏)';
+      const redactConfig = (name, data) => {
+        if (includeSecrets || !data || typeof data !== 'object') return data;
+        if (name === 'keys.json' && Array.isArray(data.keys)) {
+          // hash 是 sha256，可直接用于鉴权校验、无法离线爆破出原 key，保留；
+          // plain 才是可被直接拿来用的明文 key，抹掉
+          return { ...data, keys: data.keys.map((k) => (k && k.plain ? { ...k, plain: REDACTED } : k)) };
+        }
+        if (name === 'admin-users.json') {
+          // 口令哈希可离线爆破；脱敏后这份备份无法用于恢复登录，需含凭据版
+          const out = {};
+          for (const [u, rec] of Object.entries(data)) {
+            out[u] = rec && typeof rec === 'object' && rec.hash ? { ...rec, hash: REDACTED } : rec;
+          }
+          return out;
+        }
+        return data;
+      };
       const config = {};
       for (const f of CONFIG_FILES) {
         const p = path.join(DATA_DIR, f);
         if (fs.existsSync(p)) {
-          try { config[f] = JSON.parse(fs.readFileSync(p, 'utf8')); } catch (e) { config[f] = { __error: e.message }; }
+          try { config[f] = redactConfig(f, JSON.parse(fs.readFileSync(p, 'utf8'))); } catch (e) { config[f] = { __error: e.message }; }
         }
       }
       const ledgers = {};
@@ -502,6 +594,10 @@ const routes = [
           ledgers[f] = fs.readFileSync(path.join(DATA_DIR, f), 'utf8').split('\n').filter(Boolean).length;
         } catch (e) { ledgers[f] = -1; }
       }
+      // 审计：只记条目数与是否含凭据，不记任何内容
+      try {
+        require('../auth').audit(user.username, 'config_backup', includeSecrets ? '含凭据' : '脱敏', `${Object.keys(config).length} 个文件`);
+      } catch (e) { /* 审计失败不影响导出 */ }
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Content-Disposition': `attachment; filename="dumate2api-backup-${new Date().toISOString().slice(0, 10)}.json"`,
@@ -510,7 +606,10 @@ const routes = [
       });
       return res.end(JSON.stringify({
         exported_at: new Date().toISOString(),
-        note: 'keys.json 含 API key 明文与 admin-users.json 含密码哈希——备份文件请按敏感凭据保管；账本（jsonl）请直接拷贝 data/ 目录',
+        redacted: !includeSecrets,
+        note: includeSecrets
+          ? '本文件含 API key 明文与 admin-users.json 口令哈希——请按敏感凭据保管；账本（jsonl）请直接拷贝 data/ 目录'
+          : '本文件已脱敏（key 明文与口令哈希替换为占位符），不可用于恢复登录/密钥；需要完整备份请显式 includeSecrets=true。账本（jsonl）请直接拷贝 data/ 目录',
         config,
         ledgers,
       }, null, 2));
@@ -545,6 +644,8 @@ const routes = [
     // 响应带 no-store——备份/恢复体含 key 明文与口令哈希。
     method: 'POST',
     path: '/restore',
+    // 配置恢复体里可能含整份 keys.json / livecfg（含明文），默认 1MB 不够
+    maxBody: 16 * 1024 * 1024,
     handler: ({ res, body, user }) => {
       const out = require('../../config-restore').restore(body);
       if (!out.ok) return require('../router').sendJSON(res, 400, out);

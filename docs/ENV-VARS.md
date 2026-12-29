@@ -14,10 +14,13 @@
 
 | 形状 | 拼接处 | 说明 |
 |---|---|---|
-| `DUMATE_<CHANNEL>_REPAIR_RETRY` / `DUMATE_<CHANNEL>_HOLD_CAP` | `src/repair.js` 的 `envCaps(prefix)` | 四通道各一套（prefix = `TRAEWORK`/`QWENWORK`/`QODER`/`WORKBUDDY`），互不影响。`REPAIR_RETRY` 可被面板覆盖（`knob(prefix,'retryMax')`），`HOLD_CAP` 只在 env |
+| `DUMATE_<CHANNEL>_REPAIR_RETRY` / `DUMATE_<CHANNEL>_HOLD_CAP` | `src/repair.js` 的 `envCaps(prefix)` | **只有直连四通道**各一套（prefix = `TRAEWORK`/`QWENWORK`/`QODER`/`WORKBUDDY`），互不影响。`REPAIR_RETRY` 可被面板覆盖（`knob(prefix,'retryMax')`），`HOLD_CAP` 只在 env。搭子（`DUMATE_DUMATE_REPAIR_RETRY`）**刻意不存在**——它的链路里没有播报修复，见「搭子」节 |
+| `DUMATE_<CHANNEL>_INFLIGHT_MAX` / `DUMATE_<CHANNEL>_MIN_INTERVAL_MS` | `src/throttle.js` 的 `envNameOf()` → `src/channel-pool.js`（直连四通道）/ `src/web-pool.js`（搭子） | 五通道各一套（含 `DUMATE_DUMATE_*` 双前缀）。面板「通道风控」优先于 env，两边都现读 |
 | `DUMATE_<CHANNEL>_FEFO_DAYS` | `src/expiring.js` 的 `windowDays(channel)` | 临期窗口（天），默认 `dumate 30 / traework 7 / qwenwork 30 / workbuddy 7`，`0` 关闭。**env 每次现读**——Qoder read-idle 当年在模块加载时读死 env 的教训，这里不重犯 |
 | `DUMATE_<CHANNEL>_PICK_STRATEGY` | `src/channel-pool.js` | 选号策略；认 `least-inflight`/`least_inflight`/`lifo` 三种写法，其余按未设。面板 `concurrency.pickStrategy` 优先 |
 | `DUMATE_WORKBUDDY_RESTRICTION_*` 等九项 | `src/workbuddy/runtime.js` | 多数同时有运行期配置落盘 `data/workbuddy-runtime.json`，面板优先于 env |
+
+> **数值容错（P7-C）**：`src/env-num.js` 的 `intEnv` 管住 `DUMATE_MAX_BODY_MB`、`DUMATE_MAX_UPSTREAM_MB`、`DUMATE_MIN_MAX_TOKENS`、`DUMATE_MAX_MAX_TOKENS`、`DUMATE_UPSTREAM_TIMEOUT_MS`、`DUMATE_LAG_WARN_MS`——未设/空串/非整数/越界一律回落默认值，不再变成 NaN 让上限或钳制静默失效；`DUMATE_BODY_DRAIN_MS` 的排空语义不变，另外 413 响应前最多等 100ms 让在途请求体排空（`body-limit.waitForBodyEnd`，避免 RST 吞 413）。
 
 ## 网关与平台（跨通道）
 
@@ -37,6 +40,11 @@
 | `DUMATE_BROWSER_PATH` | 自动探测 Edge/Chrome | 登录器找不到浏览器时手动指定 |
 | WorkBuddy 融合批（2026-11-08）九项 | 见文档 | 连坐四参数（`DUMATE_WORKBUDDY_RESTRICTION_*` / `_RESTRICTED_ROTATE_MAX`，**运行期配置**`data/workbuddy-runtime.json`）、取证（`DUMATE_WORKBUDDY_DUMP_11_128` = `1` 摘要 / `full` 原文、`_DUMP_CODES`）、护栏快照（`_CREDITS_TTL_MS` / `_CREDITS_SNAPSHOT_FILE`）、签到排程（`_CHECKIN_HOUR` / `_MINUTE`）——**逐项口径见 `docs/CHANNEL-WORKBUDDY.md` 第 11 条** |
 | `DUMATE_BODY_DRAIN_MS` | `5000` | 请求体超限后「先回 413」的排空时限（ms），到期 destroy。`0` = 立即断开。原实现读完才回，大包上传中的 RST 会把 413 吞成「连接被重置」 |
+| `DUMATE_INFO_KEEPALIVE_MS` | `5000` | 首帧前零字节时的 1xx（`102 Processing`）保活间隔（ms，下限取 10）。只发过渡响应、不提交最终状态码，所以零字节收尾照样能回 4xx/5xx；流式（SSE）客户端默认就能吃。直连 Google 用 `DUMATE_GOOGLE_KEEPALIVE_MS` |
+| `DUMATE_INFO_KEEPALIVE_GRACE_MS` | `3000` | **非流式**长等待的延迟启动窗口（ms）：窗口内返回的请求一个 1xx 都不发，只有真慢的才收到 102；显式 `0` = 不延迟（退回流式口径）。见 `src/sse-write.js` 的 `startDeferredInfoKeepalive` |
+| `DUMATE_INFO_KEEPALIVE_NONSTREAM` | 未设（关闭） | 非流式 1xx 保活的整段开关：**只有显式 `1` / `on` / `true` / `yes` 才发**（大小写与首尾空白不敏感）；未设置、空值、`0`/`off`/`false`/`no` 及其它任何非法值一律不发（fail-safe，写错值不会反而打开）。默认关的原因：2026-12-25 真实客户端实测 python 的 `http.client` → `urllib3` → `requests` 栈会把 102 当最终响应，200~300ms 返回空正文；2026-12-27 owner 拍板默认改关（P38）。只作用于非流式，流式那份不受它管 |
+| `DUMATE_GOOGLE_KEEPALIVE_MS` | `5000` | 直连 Google `:streamGenerateContent` 首帧前的 102 保活间隔（ms，下限取 10）：头发出前发 102，头发出后改发 `: ping`（此时 200 已定）。实际按 `max(5, ms/2)` 定时检查「距上次写入」是否超时 |
+| `DUMATE_KEY_QUOTA` | 开 | 设 `0` 整体关闭 **Key 每日配额**闸门（`keys.daily_limit` 不再判额、计数器不再累加）。`GET /v1/usage` 会回 `quota.disabled: true` 且**不给 resets_at**——此刻 used 停在关机时刻，任何「还剩多少 / 零点重置」都是假话。`enabled()` 每次调用现读 `process.env`（不缓存），但变量本身要在进程启动前设好，故实践上等同于重启网关 |
 | `DUMATE_POOL_CREDIT_FLOOR` | 未设（`0` 关闭） | pool 层**保留积分下限**：写进池的余额低于它时该账号不进候选（`floorBlockedFor`）。数据源是 `channel-pool.noteCredits`（WorkBuddy 由 `keepalive.persistSnapshots` 顺带写入）。**`createPool` 时定死，改它要重启网关**——`/api/admin/workbuddy/guard` 会回 `poolFloor` 报当前实际生效值，界面在两边不一致时标红提示。与 `guard.threshold` 不是一回事（那个是快照级选号过滤、有 6h TTL） |
 | `DUMATE_PORT_PROBE` | 未设（开启） | 启动前端口占用检查（能连上即算占用，`/health` 不回话也算）。`0` 关闭——容器/编排里端口由外部占用时用 |
 | `DUMATE_CONTINUE_RETRY` | 未设（开启） | 设 `0` 关闭搭子的**长度截断无缝续写**（批次二十三，`src/continue.js`）：网页凭证链路上 `finish_reason=length` 且纯文本时同账号补发续写、帧接进同一条 SSE；工具参数截断不续；续写失败降级放出已扣收尾帧（截断但完整收口） |
@@ -74,6 +82,31 @@
 | `DUMATE_DUMATE_MODELS_CACHE_MS` | `60000` | 网页凭据拉取云端模型目录的缓存时长；管理端「刷新」会 `force` 跳过 |
 | `DUMATE_DUMATE_MODELS_BUDGET_MS` | `20000` | 网页凭据刷新云端目录的**总时间预算**（整池账号挨个试的上限）；超预算即返回错误、走本地降级，避免账号多/网络慢时刷新被拖住 |
 | `DUMATE_DUMATE_CAPS_FILE` | 未设 | 搭子按模型 max_tokens 上限学习表的落盘路径覆盖（测试用） |
+| `DUMATE_DUMATE_STREAM_IDLE_MS` | `90000` | 流式正文空闲看门狗（ms）：上游回 200 SSE 后只发 `: keepalive`/空 `data:` 行不算正文，超时按 504 `sse_idle_timeout` 收尾（错误体/错误帧由上层发）；`0` 关闭。单次调用可用 `opts.streamIdleMs` 覆盖（测试用） |
+| `DUMATE_SOFT_429_TOLERANCE` | `1` | **上游 429 的容忍次数**（P34，`src/soft-429.js`）：连续前 N 次 429 不冷却，第 N+1 次起才进入指数退避。`0` = 严格模式（首次即冷却）。每次 429 现读；非法值回落默认 |
+| `DUMATE_SOFT_429_BASE_MS` | `30000` | 429 指数退避**基数**（ms）：不带 Retry-After 时 `clamp(base·2^(连续次数-1), base, max)`。**面板「软冷却基数（毫秒）」`softCooldownMs` > 0 时优先于本变量**（同一条优先级：面板 > env > 默认；它同时管直连通道的旧口径基数） |
+| `DUMATE_SOFT_429_RA_MIN_MS` | `10000` | 上游 Retry-After 的**下限**（ms）：上游说 1s 也不立刻回打 |
+| `DUMATE_SOFT_429_MAX_MS` | `300000`（5min） | 429 单次冷却**上限**（ms，指数与 Retry-After 共用）。上游 `guard-retry-after-ms` 实测可给 1h~14h——那是上游队列估算，照单全收会把账号钉死半天，所以仍封顶 |
+| `DUMATE_SOFT_429_JITTER` | `0.1` | 冷却抖动上限（比例，0~1）：`delay × (1 + rand×jitter)`，**只加不减**（防多账号同拍重试） |
+| `DUMATE_SOFT_429_OK_RESET` | `3` | 连续成功多少次才把「连续 429 计数」清零（单次成功不清，避免退避被偶然成功反复重置） |
+| `DUMATE_DUMATE_RATE_MAX_MS` | `7200000`（2h） | 显式限流头 `guard-retry-after-ms` → 池软冷却的**封顶**（上游实测可给 1h~14h；默认沿用 `pool.js` 的 2h 封顶，设更大值才放行更久冷却）。**自 P34 起不再封顶搭子 429 的 RA**——搭子走 `DUMATE_SOFT_429_MAX_MS`（默认 300s）；本变量仍作用于直连四通道的显式时长冷却。`pool.js` 单例创建时读取，**改它需重启网关**；非法/0 回默认 |
+| `DUMATE_IMAGE_INLINE` | 未设（开启） | 设 `0` 关闭远程 http(s) 图片内联（P0-4）：转发前把 `image_url` / `input_image` 外链下载为 data URI，失败保留原 URL 交上游报错。仅 `needsModelMap`（搭子）路径 |
+| `DUMATE_IMAGE_INLINE_MAX_MB` | `10` | 单张远程图片下载上限（MB），超 `Content-Length` 或流式累计超限即放弃内联 |
+| `DUMATE_IMAGE_INLINE_TIMEOUT_MS` | `15000` | 单张远程图片下载超时（ms），重定向每一跳各自计时 |
+| `DUMATE_IMAGE_INLINE_MAX_IMAGES` | `20` | 单请求最多尝试内联的远程图片数，其余计入 `skipped` 保留原 URL |
+| `DUMATE_IMAGE_INLINE_ALLOW_PRIVATE` | 未设（拒绝） | 设 `1` 才允许内联私网/环回/链路本地/云元数据地址（含 DNS 解析结果）；默认拒绝防 SSRF，自建图床/测试才开 |
+| `DUMATE_CLIENT_SHAPE` | `official`（2026-12-17 探针后切换） | 搭子出站聊天头形状：`official`（默认：官方聊天 UA + 每账号 `bceAccountId` + 虚拟设备头 `X-Dumate-Device-Id` + 每次尝试新 `X-Dumate-Request-Id`/`Traceparent` + `Baggage` + `X-Dumate-Session-Id`）或 `web`（旧形状：`X-Dumate-Client-Type: web` + `X-Dumate-Account-Id: global`，出问题时一键退回）。真机 A/B：两账号 `model-text` 都 200；`ernie-v55-flash-preview`/`doubao-seed-2-1-lite` 在 `official` 下 200（`web` 下 400 required headers invalid），`minimax-m4`/`glm-54` 从 400 变 403 model_access_denied。每次调用现读；设备 ID 落 `web-accounts.json` 的 `deviceId` 字段 |
+| `DUMATE_DESKTOP_VERSION` | `1.0.100` | 搭子 ASR `sessionToken` 请求的 `dumate-version` 头（桌面 console 形态；上游是否校验未实测） |
+| `DUMATE_DUMATE_BODY_DEDUPE` | 未设（关闭） | 设 `1` 开启搭子出站请求体无损去重（`src/body-slim.js`）：只折叠相邻逐字节相同的普通消息/连续重复 system；`tool`/`function`/带 `tool_calls` 的 assistant 永远豁免。默认关（重复消息有时是用户有意为之） |
+| `DUMATE_DUMATE_INFLIGHT_MAX` | `0`（= 池默认 4） | **搭子单号在途并发帽**（P1-1，消费点 `src/web-pool.js`）。上游暗改倍率时唯一可操作面是把消耗摊平、别让号被打爆（issue #32）；设 `1` = 单号串行。`0` 与未设同义（0 个在途名额是死锁）。面板「通道风控 → 搭子」优先于本变量 |
+| `DUMATE_DUMATE_MIN_INTERVAL_MS` | `0`（关） | 搭子单号**最小发射间隔**（ms）。判据是「上次被选中发射」的时刻（`pool.js` 的 `last_pick_at`，不是请求结束），所以约束的是节奏不是时长。**只约束新会话首轮**：带 exclude 的故障转移/换号轮完全不看它（否则两个号会变成「没有可用账号」）；且全部候选都在间隔内时**放宽一次照常给号**——搭子号少，硬拦会把「慢点发」变成用户看得见的 503。面板优先于本变量 |
+| （**没有** `DUMATE_DUMATE_REPAIR_RETRY`） | — | 不是遗漏：`retryMax` 喂的是 `src/repair.js` 的**播报修复重试**，而搭子链路（`web-pool.js` / `fallback-web.js`）里根本没有 repair 环节——已 grep 确认只有千问/TRAE/Qoder/WorkBuddy 四个 provider 在用。所以面板与 env 都不给这个旋钮（`throttle.KNOBS_BY_CHANNEL.dumate` 只有两条），设了也不读、写面板会被 strict 清洗拒绝。**将来若给搭子接上播报修复，再同时加旋钮 + 消费点 + 界面列**，别先留个空位 |
+| `DUMATE_RATE_MONITOR_INTERVAL_DAYS` | `7` | 实测倍率自动重测周期（天，1-90）。**只在没保存过配置时生效**——管理端 PUT `/dumate-rate-monitor/config` 一旦保存就以落盘的 `data/dumate-rate-monitor.json` 为准。默认 7 的依据：#32 那次真机调价是「一次 +16.6%」量级，7 天足够早发现，又不至于让监控自己成为新的消耗源 |
+| `DUMATE_RATE_MONITOR_HOUR` / `DUMATE_RATE_MONITOR_MINUTE` | `4` / `30` | 重测时点（本地时区，**两个都要设**，同 `DUMATE_AUTO_CHECKIN_*` 的规矩）。排程抖动只在 0~10%（上限 12h）之间**延后**、绝不提前——提前会让「刚保存配置」立刻撞上一次计费探针 |
+| `DUMATE_RATE_MONITOR_DAILY_CAP` | `2` | **每账号每日探针次数上限**（1-20）。独立计数落 `data/dumate-rate-caps.json`，按**北京日界**归零（没复用 `task-caps` 的 KINDS——那套是给任务/抽奖的，混用会让两个语义互相踩）。成本账：出厂值下最坏约 17 次调用/月、<2 积分 |
+| `DUMATE_RATE_MONITOR_MAX_PER_ROUND` | `4` | 单轮最多重测几个模型（1-20）。**与日上限相互作用**：模型数 > 账号数 × 日上限时一轮测不完，多出的记 `capped` 等下一轮——界面 `rationale` 里有这句，别只看到「一直触顶」 |
+| `DUMATE_RATE_MONITOR_MODELS` | `qwen38-flash` | 默认待测清单（逗号分隔，取前 `MAX_PER_ROUND` 个）。只影响未保存配置时的默认值。探针走网页池，清单路由名直传并记在**真实后端**上（与 `dumate-rate-cache.json` 的键归一口径一致） |
+| （**没有** `DUMATE_RATE_MONITOR=1` 这类强制开启项） | — | 不是遗漏：`enabled` 出厂 `false`，**唯一开启入口**是管理端 `PUT /api/admin/dumate-rate-monitor/config`（且落审计）。`DUMATE_BALANCE_REFRESH` 有 env 后门，但那条是纯读接口不花钱；本模块每跑一次都是真实计费请求，所以刻意不提供「用环境变量默默打开」的路径 |
 
 ## 千问办公
 
@@ -168,6 +201,7 @@
 | `DUMATE_MEDIA_POLL_INTERVAL_MS` | `1500` | 生图轮询间隔（ms） |
 | `DUMATE_MEDIA_VIDEO_POLL_TIMEOUT_MS` | `900000` | 视频生成轮询总超时（ms）——视频是分钟级任务，与生图的 120s 分开。超时回 504 + taskId，任务在上游继续 |
 | `DUMATE_MEDIA_VIDEO_POLL_INTERVAL_MS` | `10000` | 视频轮询间隔（ms） |
+| `DUMATE_MEDIA_REF_MAX_BYTES` | `10485760`（10 MiB） | 参考图（图生图）上传的字节上限（`src/media-bos.js`）。管理端 `POST /api/admin/media/reference-image` 与模块直调都按此判 413；类型白名单按魔数判定（PNG / JPEG / WEBP），不受此变量影响 |
 
 ## Langfuse 埋点导出
 
@@ -191,6 +225,11 @@
 - 表里 `_RELEASE_VERSION` / `_MINUTE` 这类缩写接前一个全名读（`DUMATE_QWENWORK_RELEASE_VERSION`、
   `DUMATE_QODER_CHECKIN_MINUTE`）；直接 grep 下划线开头的片段搜不到。
 - `DUMATE_WORKBUDDY_DUMP_11_128` 含数字段，写正则别用 `[A-Z_]+$` 收尾漏掉它。
+- **倍率监控的变量名不带通道前缀**：是 `DUMATE_RATE_MONITOR_*`，**不是** `DUMATE_DUMATE_RATE_MONITOR_*`。
+  同族的 `DUMATE_DUMATE_INFLIGHT_MAX` / `DUMATE_DUMATE_MIN_INTERVAL_MS` 走的是 throttle.js 的
+  「`DUMATE_<通道大写>_<旋钮>`」动态拼接规则（所以下面会双写 DUMATE），而倍率监控是独立模块、
+  自己直接读固定名。**两种命名并存是事实**，别去"统一"它们：throttle 那族是自动派生的
+  （加通道不用改代码），监控这族是手写死的（六个变量各有语义，不值得为它建一套规则）。
 
 ## 还没进这份表的变量（如实记缺口，不是遗漏的 bug）
 

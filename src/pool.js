@@ -25,7 +25,9 @@
 // 迁移矩阵（事件 → 动作 → 字段,对齐 transition.go 的正交性设计）:
 //
 //   cooldown{kind,until,reason} ← noteError(soft/hard) / freeze / 冷却自然到期
-//   soft_streak                 ← noteError(soft) 有界退避;noteSuccess/revive 清
+//   soft_streak                 ← noteError(soft) 旧口径有界退避;noteSuccess/revive 清
+//   soft_429_streak/-ok_streak  ← noteError(soft, {softPolicy:'tolerant'})（P34 搭子
+//                                 口径：容忍 + 指数 + 抖动）;连续成功 okReset 次清零
 //   model_cooldowns             ← noteError(model);账号级冷却清它;noteSuccess 不清
 //                                 （每模型独立计时,其他模型的成功不得抹掉）
 //   breaker{fails,retry,until}  ← noteError(breaker);noteSuccess 清;disable 保留
@@ -74,6 +76,11 @@ const fs = require('fs');
 const path = require('path');
 const filelock = require('./filelock');
 const fileperm = require('./fileperm');
+// 429 软冷却策略（P34）：容忍次数 + 指数退避 + 抖动。纯计算在 soft-429.js，
+// 本模块只负责「什么时候调它、结果怎么落进状态机」。opt-in 由 noteError 的
+// 第三个参数 { softPolicy: 'tolerant' } 决定——搭子（web-pool）启用，直连
+// 四通道（channel-pool）保持旧口径（它们另有上游排队时长的实测定案）。
+const soft429 = require('./soft-429');
 
 const DATA_DIR = process.env.DUMATE_ADMIN_DATA || path.resolve(__dirname, '..', 'data');
 const STATE_FILE = process.env.DUMATE_POOL_STATE || path.join(DATA_DIR, 'pool-state.json');
@@ -84,7 +91,12 @@ const DEFAULTS = {
   breakerThreshold: 3,        // 连续失败多少次触发熔断
   breakerCooldownMs: 30 * 60 * 1000,       // 首次熔断时长
   breakerCooldownMaxMs: 6 * 60 * 60 * 1000, // 熔断指数退避封顶
-  softBaseMs: 5 * 60 * 1000,  // 软冷却基数（沿用旧 COOLDOWN_MS,行为不回退）;生产单例被 livecfg.softCooldownMs 热覆盖（>0 时）
+  // 旧口径软冷却基数（无 RA 的 soft 错误按 base × 2^streak 退避）。**搭子
+  // （web-pool）的 429 自 P34 起不再走这条**——改由 src/soft-429.js 的容忍
+  // 口径（默认 30s 起、封顶 5min）；这里是直连四通道与「显式 RA」两条旧路径的
+  // 基数。生产单例被 livecfg.softCooldownMs 热覆盖（>0 时；旧口径与 P34 容忍
+  // 口径都把它当基数，见 soft-429.resolve 的 hot 分支）。
+  softBaseMs: 5 * 60 * 1000,
   softMaxMs: 2 * 60 * 60 * 1000,           // 软冷却退避封顶（defaultSoftRateMax）
   modelBlockBaseMs: 6 * 60 * 60 * 1000,    // 模型级负缓存首 TTL（11102 语义）
   modelBlockMaxMs: 24 * 60 * 60 * 1000,    // 模型级负缓存封顶
@@ -121,6 +133,11 @@ function newEntry(id) {
     // 冷却域
     cooldown: { kind: '', until: 0, reason: '' },
     soft_streak: 0,
+    // 容忍口径的 429 计数（P34，仅搭子链路启用；直连四通道不读这两项）：
+    //   soft_429_streak = 含被容忍那几次在内的连续 429 次数
+    //   soft_ok_streak  = 连续成功次数，达 okReset 才把上者清零
+    soft_429_streak: 0,
+    soft_ok_streak: 0,
     model_cooldowns: {}, // model → { until, reason, hits }
     // 熔断域（与冷却域正交）
     breaker: { fails: 0, retry_count: 0, until: 0 },
@@ -164,7 +181,10 @@ function clampMsg(s) {
 /**
  * 创建池实例。
  * @param {object} [opts] DEFAULTS 的键均可覆盖;file 为持久化路径（null = 纯内存）,
- *   now 为时钟注入（测试用）。
+ *   now 为时钟注入（测试用）。另两个 P34 注入点：
+ *   - `soft429`：容忍口径策略覆盖（{tolerance, baseMs, raMinMs, maxMs,
+ *     jitterRatio, okReset}），测试用来锁公式与关抖动；
+ *   - `random`：抖动随机源（() => [0,1)），不传 = Math.random。
  */
 function createPool(opts = {}) {
   const o = { ...DEFAULTS, ...opts };
@@ -196,10 +216,12 @@ function createPool(opts = {}) {
   // 迁移原语（对齐 transition.go:状态字段只经这些原语改动）
   // ---------------------------------------------------------------------------
 
-  /** 清冷却域（until/kind/reason/softStreak/modelCooldowns）;熔断域不动 */
+  /** 清冷却域（until/kind/reason/softStreak/modelCooldowns/容忍计数）;熔断域不动 */
   function clearCooling(e) {
     e.cooldown = { kind: '', until: 0, reason: '' };
     e.soft_streak = 0;
+    e.soft_429_streak = 0;
+    e.soft_ok_streak = 0;
     e.model_cooldowns = {};
   }
 
@@ -276,6 +298,33 @@ function createPool(opts = {}) {
   }
 
   /**
+   * 容忍口径的上游 429（P34）：容忍次数 + 指数退避 + 抖动。
+   *
+   * 只由搭子链路启用（`web-pool.markFailure` 传 `{ softPolicy: 'tolerant' }`）。
+   * 直连四通道走上面的 `applySoftCooldown`：它们的限流信封带 (账号,模型) 粒度
+   * 与上游排队时长，另有实测定案（docs/CHANNEL-QODER.md），不能一起换口径。
+   *
+   * 判定与时长计算在 `src/soft-429.js`（单一实现）；这里只管状态：
+   *   - 已在有效软冷却中：不叠加、不延长，也不再加计数（并发兜底探测不得把
+   *     冷却越堆越厚，沿用旧口径的防回归）；
+   *   - 计数（含被容忍的次数）先 +1，再算时长；算出 0 = 容忍，不设冷却；
+   *   - 设了冷却就清模型级豁免（与旧口径一致，防上一次豁免泄漏）。
+   */
+  function applyTolerant429(e, now, reason, retryAfterMs) {
+    if (e.cooldown.kind === 'soft' && e.cooldown.until > now) return;
+    const cfg = soft429.resolve({ overrides: o.soft429, hot: !!o.hotSoftCooldown });
+    e.soft_429_streak = (e.soft_429_streak | 0) + 1;
+    e.soft_ok_streak = 0;
+    const rand = typeof o.random === 'function' ? o.random() : Math.random();
+    const plan = soft429.computeDelay({
+      consecutive429: e.soft_429_streak, retryAfterMs, rand, cfg,
+    });
+    if (!(plan.delayMs > 0)) return; // 容忍：账号保持可选中
+    e.cooldown = { kind: 'soft', until: now + plan.delayMs, reason };
+    e.model_cooldowns = {};
+  }
+
+  /**
    * 模型级软冷却：上游的排队是 **(账号, 模型)** 粒度（信封带 modelKey），
    * 一个模型排长队不该把整个账号封掉。
    *
@@ -341,9 +390,11 @@ function createPool(opts = {}) {
   /**
    * 记一次错误,按 classify 的 kind 分发到对应惩罚域。
    * kind 为 null（其余 4xx,请求自身问题）只累计观测,不惩罚账号。
+   * @param {object} [opts] { softPolicy: 'tolerant' } = 429 走 P34 容忍口径
+   *   （搭子链路）；不传 = 旧口径（直连四通道与所有既有直调方）。
    * @returns {boolean} 本次是否导致禁用（session_dead 达阈）
    */
-  function noteError(id, info) {
+  function noteError(id, info, opts = {}) {
     const e = ensure(id);
     const now = nowMs();
     e.err_total++;
@@ -355,6 +406,7 @@ function createPool(opts = {}) {
     if (kind === 'soft') {
       // scope==='model'：上游只排这个模型的队，别把账号整体封掉
       if (info && info.scope === 'model') applyModelSoftCooldown(e, now, info.model, reason, info.retryAfterMs);
+      else if (opts && opts.softPolicy === 'tolerant') applyTolerant429(e, now, reason, info && info.retryAfterMs);
       else applySoftCooldown(e, now, reason, info && info.retryAfterMs);
     }
     else if (kind === 'hard') applyHardCooldown(e, now, reason, info.durationMs);
@@ -378,6 +430,16 @@ function createPool(opts = {}) {
     e.breaker.retry_count = 0;
     e.breaker.until = 0;
     e.soft_streak = 0;
+    // 容忍口径（P34）：单次成功不足以证明「超速已经过去」——一次成功的请求
+    // 可能只是换了模型/很短的请求。连续成功 okReset（默认 3）次才清零连续
+    // 429 计数，否则退避会被一个偶然的成功反复重置回 30s。直连通道不读
+    // soft_429_streak，这里多维护一个计数对它们无影响。
+    const cfg = soft429.resolve({ overrides: o.soft429 });
+    e.soft_ok_streak = (e.soft_ok_streak | 0) + 1;
+    if (e.soft_ok_streak >= cfg.okReset) {
+      e.soft_ok_streak = 0;
+      e.soft_429_streak = 0;
+    }
     e.session_dead_fails = 0;
     markDirty();
   }
@@ -594,6 +656,8 @@ function createPool(opts = {}) {
     e.disabled_reason = clampMsg(rec.disabled_reason);
     e.paused = !!rec.paused;
     e.soft_streak = Math.max(0, rec.soft_streak | 0);
+    e.soft_429_streak = Math.max(0, rec.soft_429_streak | 0);
+    e.soft_ok_streak = Math.max(0, rec.soft_ok_streak | 0);
     e.session_dead_fails = Math.max(0, rec.session_dead_fails | 0);
     e.credits = Number.isFinite(rec.credits) ? rec.credits : null;
     e.credits_total = Number.isFinite(rec.credits_total) ? rec.credits_total : null;
@@ -634,6 +698,8 @@ function createPool(opts = {}) {
       disabled_reason: e.disabled_reason || '',
       paused: e.paused,
       soft_streak: e.soft_streak,
+      soft_429_streak: e.soft_429_streak || 0,
+      soft_ok_streak: e.soft_ok_streak || 0,
       session_dead_fails: e.session_dead_fails,
       credits: e.credits,
       credits_total: e.credits_total,
@@ -902,6 +968,8 @@ function createPool(opts = {}) {
       cooldown_until: e.cooldown.until,
       cooldown_reason: e.cooldown.reason,
       soft_streak: e.soft_streak,
+      soft_429_streak: e.soft_429_streak,
+      soft_ok_streak: e.soft_ok_streak,
       model_cooldowns: Object.entries(e.model_cooldowns)
         .filter(([, mc]) => mc.until > now)
         .map(([model, mc]) => ({ model, until: mc.until, reason: mc.reason, hits: mc.hits })),
@@ -917,6 +985,11 @@ function createPool(opts = {}) {
       err_total: e.err_total,
       last_used_at: e.last_used_at || null,
       last_success_at: e.last_success_at || null,
+      // 上次**被选中发射**的时刻（markPick 写）。节奏闸门（P1-1 搭子）判的是
+      // 发射间隔，不是请求时长，所以必须与 last_used_at（进 noteSuccess 才写）
+      // 分开。只读暴露，不落盘——运行态观测，重启后从 0 起算（等价于「刚发射过」
+      // 的窗口本来就短）。0 = 本进程从没选过它。
+      last_pick_at: e.last_pick_at || 0,
       last_error: e.last_error || '',
     };
   }
@@ -945,6 +1018,19 @@ function createPool(opts = {}) {
     return isHealthy(ensure(id), nowMs());
   }
 
+  /**
+   * 只读：该账号上次**被选中发射**的时刻（0 = 从没选过 / 无记录）。
+   *
+   * 为什么单独开一个函数而不让调用方读 `status(id).last_pick_at`：`status` 走
+   * `ensure()`，会给一个本不存在的账号**凭空建出池内条目**，于是 `snapshot()`
+   * 与 `counts()` 多出幽灵行。节奏闸门是高频读（每次选号 × 每个候选），
+   * 这种副作用会被放大成可见的状态差异，所以这里刻意用 `states.get`。
+   */
+  function lastPickAt(id) {
+    const e = states.get(String(id));
+    return e ? (Number(e.last_pick_at) || 0) : 0;
+  }
+
   // 启动:读旧状态 → 起 flusher
   load();
   startFlusher();
@@ -957,7 +1043,7 @@ function createPool(opts = {}) {
     // 在途
     acquire, release,
     // 选号与查询
-    pick, status, snapshot, counts, isHealthy: isHealthyId,
+    pick, status, snapshot, counts, isHealthy: isHealthyId, lastPickAt,
     // P1-2：纯判据导出供离线验证（floor 缺省时用本实例的 creditFloor）。
     internals: { floorBlockedFor },
     // 持久化
@@ -969,5 +1055,13 @@ function createPool(opts = {}) {
 // 默认单例:web-pool（网关进程）与管理端共用同一份 pool-state.json。
 // flusher 周期 5s,进程退出由调用方调 close()（unref 过,不阻塞退出）。
 // hotSoftCooldown:软冷却基数热读 livecfg（仅生产单例,测试池保持对机器配置不敏感）。
-const pool = createPool({ file: STATE_FILE, hotSoftCooldown: true });
+// DUMATE_DUMATE_RATE_MAX_MS：显式限流头（guard-retry-after-ms）的软冷却封顶
+// 可配（2026-12-17 P0-1，上游实测可给 1h~14h；默认仍 2h，createPool 时定死、
+// 改它需重启网关）。
+const RATE_MAX_ENV = Number(process.env.DUMATE_DUMATE_RATE_MAX_MS);
+const pool = createPool({
+  file: STATE_FILE,
+  hotSoftCooldown: true,
+  ...(Number.isFinite(RATE_MAX_ENV) && RATE_MAX_ENV > 0 ? { softMaxMs: RATE_MAX_ENV } : {}),
+});
 module.exports = { createPool, pool, DEFAULTS, STATE_FILE, msUntilNext4AM };

@@ -4,7 +4,7 @@
       <template #actions>
         <!-- 观测一轮：真实查询全部账号余额并写入流水（只读，不消耗积分）。
              排程保活未开时这是唯一的主动观测入口 -->
-        <a-button size="small" class="ghost-btn" :loading="observing" @click="observeNow">观测一轮</a-button>
+        <a-button v-if="isAdmin" size="small" class="ghost-btn" :loading="observing" @click="observeNow">观测一轮</a-button>
         <a-button size="small" class="ghost-btn" :loading="loading" @click="refresh">刷新</a-button>
         <TableDensitySwitch />
 </template>
@@ -15,14 +15,13 @@
       v-if="loadErr"
       type="error"
       show-icon
-      class="mb-3"
       :message="loadErr"
       description="读取余额流水失败；可点右上角「刷新」重试。"
     />
 
     <!-- 观测的部分失败：toast 只看得到前 240 字且一消即逝，失败账号多时
          用户根本不知道哪些号没查到。完整清单留在本页，与成功总数并存 -->
-    <a-alert v-if="observeFailed.length" type="warning" show-icon class="mb-3"
+    <a-alert v-if="observeFailed.length" type="warning" show-icon
       :message="`最近一轮观测：${observeFailed.length} 个账号未查到余额（成功 ${observeSucceeded}，见下方明细）`">
       <template #description>
         <a-button size="small" class="ghost-btn mb-1" @click="observeFailedOpen = !observeFailedOpen">
@@ -80,7 +79,8 @@
           ? '当前筛选条件下没有余额观测——放宽账号筛选 / 关掉「仅看临期」再看；若确实无数据，可在上方清除筛选后观测一轮'
           : '窗口内没有余额观测——这里画的是观测流水，不是实时余额：余额只在签到 / 保活 / 手动刷新 / 手动观测时写入账本'">
         <div class="flex flex-col items-center gap-2">
-          <a-button type="primary" size="small" :loading="observing" @click="observeNow">立即观测一轮余额</a-button>
+          <a-button v-if="isAdmin" type="primary" size="small" :loading="observing" @click="observeNow">立即观测一轮余额</a-button>
+          <span v-else class="text-xs text-slate-400">观测是管理员操作（viewer 只读）</span>
           <span class="text-xs text-slate-400">查询各通道全部账号的真实余额（只读，不消耗积分）；打开「每日保活排程」可自动积累观测</span>
         </div>
       </a-empty>
@@ -152,6 +152,7 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import TableDensitySwitch from '@/components/TableDensitySwitch.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
@@ -163,6 +164,7 @@ import { balanceApi } from '@/api/points'
 import type { BalanceEvent } from '@/api/points'
 import client from '@/api/client'
 import { useAutoRefresh } from '@/stores/ui'
+import { isAdmin } from '@/stores/auth'
 import { smartPrecision } from '@/utils/statPrecision'
 import { quietError, clearQuietError } from '@/utils/quietToast'
 
@@ -209,7 +211,13 @@ const observeFailedOpen = ref(false)
 // 立即观测一轮：逐账号限速的慢动作（可能十几秒以上），按钮 loading 全程按住；
 // 失败账号逐个如实报出，不让部分失败被「observed/total」总数掩盖
 async function observeNow() {
+  if (observing.value) return
   observing.value = true
+  // 先清掉上一轮的结论：本次失败（!ok 或抛错）时若保留旧清单，页面会
+  // 把上一轮的部分失败继续标成「最近一轮观测」，像是本次的结果。
+  observeFailed.value = []
+  observeSucceeded.value = 0
+  observeFailedOpen.value = false
   try {
     const { data } = await balanceApi.observe()
     if (!data.ok) { message.error(data.error || '观测失败'); return }
@@ -223,7 +231,7 @@ async function observeNow() {
     }
     await load()
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '观测请求失败')
+    message.error(errText(e, '观测请求失败'))
   } finally {
     observing.value = false
   }
@@ -303,6 +311,14 @@ const chartKeys = computed(() => {
   let ks = accountKeys.value.filter((k) => !allow.size || allow.has(k))
   if (onlyExpiring.value) ks = ks.filter((k) => expiringKeys.value.has(k))
   return ks
+})
+
+// 颜色槽位按**全量账号集**分配，而不是按当前过滤后的下标——否则筛掉一个
+// 账号会让其余账号整体换色，读者刚建立的「颜色=账号」对应关系就废了
+const colorSlotOf = computed(() => {
+  const m = new Map<string, number>()
+  accountKeys.value.forEach((k, i) => m.set(k, i))
+  return m
 })
 
 const labelOf = (key: string) => webNames.value.get(key) || keyOf(key)
@@ -424,14 +440,16 @@ async function load() {
     await nextTick()
     renderChart()
   } catch (e: any) {
+    if (seq !== balSeq) return // 旧窗口的慢失败不能盖到新窗口的横幅上
     // load() 挂在 useAutoRefresh 上：连续失败只弹第一次（10s 档坏接口 =
     // 每分钟 6 条同样的 toast），成功后复位。手动观测的报错不走这里。
     // 横幅另记一份：quietError 只弹一次，之后失败没有可见面，
     // 空态会把「读取失败」读成「窗口内没有观测」
-    loadErr.value = e?.response?.data?.error || e?.message || '读取余额流水失败'
+    loadErr.value = errText(e, '读取余额流水失败')
     quietError(message.error, 'balance-trend', loadErr.value)
   } finally {
-    loading.value = false
+    // 序号守卫：旧窗口的慢响应已在上面 return，不能顺带把新请求的 spinner 关掉
+    if (seq === balSeq) loading.value = false
   }
 }
 
@@ -463,6 +481,11 @@ let chartInst: ECharts | null = null
 
 function renderChart() {
   if (!chartEl.value) return
+  // 先判有无数据再 init：容器在 v-show="hasData" 里，无数据时 display:none
+  // 宽度为 0，先 ensureChart 会触发 ECharts「Can't get DOM width or height」
+  // 告警并留下一个尺寸为 0 的实例。
+  if (!hasData.value) { chartInst?.clear(); return }
+  if (!chartEl.value.clientWidth || !chartEl.value.clientHeight) return
   // 统一走 ensureChart：将来容器一旦改成 v-if 重建，裸 init 的实例会指向已销毁
   // 的 DOM（切通道后 canvas 永久空白），判据是 inst.getDom() !== el。
   const fresh = !chartInst || chartInst.getDom() !== chartEl.value
@@ -470,7 +493,6 @@ function renderChart() {
   // 容器尺寸对不上就先 resize：首次渲染可能在 v-show 翻转前后发生，
   // init 拿到的尺寸/DPR 与当前不一致时会整幅画不出来（实测踩中）
   if (!fresh && chartInst.getWidth() !== chartEl.value.clientWidth) chartInst.resize()
-  if (!hasData.value) { chartInst.clear(); return }
 
   const now = Date.now()
   const from = now - windowHours.value * 3600000
@@ -512,7 +534,8 @@ function renderChart() {
   const series: any[] = []
   const legendNames: string[] = []
   keys.forEach((k, idx) => {
-    const color = SERIES[idx % SERIES.length]
+    const slot = colorSlotOf.value.get(k) ?? idx
+    const color = SERIES[slot % SERIES.length]
     const g = grids.get(k) || []
     const obs: ([number, number, number] | null)[] = g.map((p) => (p && !p.est ? [p.ts, p.v, p.since] : null))
     const est: ([number, number, number] | null)[] = g.map((p) => (p && p.est ? [p.ts, p.v, p.since] : null))

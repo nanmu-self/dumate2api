@@ -1,9 +1,9 @@
 <template>
   <div class="page">
-    <PageHeader title="运维告警" sub="七类规则只读本地事实 · 静默窗与迟滞防狼来了">
+    <PageHeader title="运维告警" sub="规则只读本地事实 · 静默窗与迟滞防狼来了">
       <template #actions>
         <a-button size="small" class="ghost-btn" :loading="loading" @click="refresh">刷新</a-button>
-        <a-button size="small" :loading="evaluating" @click="evaluate(false)">立即评估</a-button>
+        <a-button v-if="isAdmin" size="small" :loading="evaluating" @click="evaluate(false)">立即评估</a-button>
         <a-popconfirm
           v-if="isAdmin"
           title="评估并立即推送（会用下面「推送通道」的配置真实发出消息）？"
@@ -115,6 +115,47 @@
       </a-alert>
     </a-card>
 
+    <!-- 告警事件流水（P29 / #32「事后能翻账」）：alerts-state.json 只存活跃快照，
+         恢复后即删；这份只追加的历史让「那次倍率涨价什么时候触发、什么时候
+         推送、什么时候恢复」事后可回看。倒序，最新在前。 -->
+    <a-card :bordered="false">
+      <template #title>
+        <span class="section-title">告警事件流水</span>
+        <a-tag v-if="history.length" color="default" class="ml-2">{{ history.length }} 条</a-tag>
+        <a-tag v-else color="green" class="ml-2">暂无</a-tag>
+      </template>
+      <a-spin v-if="loading && !loaded" size="small" />
+      <a-empty v-else-if="!history.length" description="还没有评估过，或历史流水被清空" />
+      <a-table
+        v-else
+        :size="tableSize()"
+        :pagination="false"
+        :columns="historyColumns"
+        :data-source="history"
+        row-key="ts"
+        :scroll="{ x: 820 }"
+      >
+        <template #bodyCell="{ column, record }">
+          <template v-if="column.key === 'action'">
+            <a-tag :color="historyActionColor(record.action)">{{ historyActionText(record.action) }}</a-tag>
+          </template>
+          <template v-else-if="column.key === 'rule'">{{ ruleLabel(record.rule) }}</template>
+          <template v-else-if="column.key === 'trigger'">
+            <span class="text-xs" :class="record.trigger === 'manual' ? 'text-amber-600' : 'text-slate-500'">
+              {{ record.trigger === 'manual' ? '手动' : record.trigger === 'auto' ? '自动' : '—' }}
+            </span>
+          </template>
+          <template v-else-if="column.key === 'at'">
+            <span class="num">{{ fmtTime(record.ts) }}</span>
+          </template>
+        </template>
+      </a-table>
+      <div class="text-xs text-slate-500 mt-2">
+        fired=命中并进入活跃（可推送）；silence=命中但在静默窗内、本轮不推（有这条才分得清
+        「命中了但没推」与「没命中」）；resolved=恢复。同一规则+对象在静默窗内只推一次。
+      </div>
+    </a-card>
+
     <!-- 规则阈值 -->
     <a-card :bordered="false">
       <template #title>
@@ -122,8 +163,13 @@
         <a-tag v-if="!isAdmin" color="default" class="ml-2">只读（viewer）</a-tag>
       </template>
       <template #extra>
-        <a-button v-if="isAdmin" type="primary" size="small" :loading="saving" @click="save">保存</a-button>
+        <a-button v-if="isAdmin" type="primary" size="small" :loading="saving" :disabled="!loaded" @click="save">保存</a-button>
       </template>
+
+      <a-alert v-if="!loaded && !loading" type="warning" show-icon class="mb-2"
+        message="配置尚未读取成功：下方是内置默认值，保存已禁用（避免把默认值写回服务端）" />
+      <a-alert v-else-if="dirty" type="info" show-icon class="mb-2"
+        message="有未保存的修改：自动刷新不会覆盖表单，保存后生效" />
 
       <div class="space-y-4">
         <div v-for="r in ALERT_RULES" :key="r.rule" class="rule-row">
@@ -138,9 +184,9 @@
                 :aria-label="`${f.label}${f.unit ? `（${f.unit}）` : ''}`"
                 v-model:value="form[f.key] as number"
                 :min="0"
-                :max="f.key === 'errorRate' ? 1 : f.key === 'offHoursStart' || f.key === 'offHoursEnd' ? 23 : undefined"
+                :max="RATIO_KEYS.has(f.key) ? 1 : (f.key === 'offHoursStart' || f.key === 'offHoursEnd') ? 23 : undefined"
                 :step="f.step ?? 1"
-                :precision="f.key === 'errorRate' ? 2 : 0"
+                :precision="RATIO_KEYS.has(f.key) ? 2 : 0"
                 :disabled="!isAdmin"
                 size="small"
                 style="width: 130px"
@@ -198,16 +244,17 @@
 </template>
 
 <script setup lang="ts">
+import { errText } from '@/utils/errText'
 import { tableSize } from '@/stores/table'
 import TableDensitySwitch from '@/components/TableDensitySwitch.vue'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, nextTick, onMounted, reactive, ref, watch } from 'vue'
 import { App } from '@/components/antd'
 import { quietError, clearQuietError } from '@/utils/quietToast'
 import { useRouter } from 'vue-router'
 import PageHeader from '@/components/PageHeader.vue'
 import client from '@/api/client'
 import { alertsApi, ALERT_RULES, ALERT_TUNING, metricsPaths } from '@/api/alerts'
-import type { ActiveAlert, AlertConfig } from '@/api/alerts'
+import type { ActiveAlert, AlertConfig, AlertEvent } from '@/api/alerts'
 import { isAdmin } from '@/stores/auth'
 import { useAutoRefresh } from '@/stores/ui'
 import { fmtTime } from '@/utils/format'
@@ -228,18 +275,50 @@ const active = ref<ActiveAlert[]>([])
 const actionable = computed(() => active.value.filter((a) => a.level !== 'info'))
 const hints = computed(() => active.value.filter((a) => a.level === 'info'))
 const lastRun = ref<Awaited<ReturnType<typeof alertsApi.evaluate>>['data'] | null>(null)
+// 告警事件流水（P29 / #32「事后能翻账」）：来自 GET /alerts 的 history 字段
+const history = ref<AlertEvent[]>([])
 const metricsPreview = ref('')
 const metricsLoading = ref(false)
 
 const origin = typeof window !== 'undefined' ? window.location.origin : ''
 
 // 阈值用 reactive 持有全量；保存时整包提交（服务端逐字段校验非负数字）
+// 初值与后端 `src/admin/alerts.js` 的 defaults() 一致。这里只是「首屏读到
+// 配置之前」的兜底显示，真正生效的是服务端返回值（applyConfig 整包回填）。
+// 缺字段会被 vue-tsc 直接拦下——这条 union 不是装饰，忘了补就是编译错误。
 const form = reactive<AlertConfig>({
   minUsable: 1, taskFailStreak: 2, tokenWarnHours: 24,
   errorRate: 0.5, errorMinRequests: 5, keyBurst: 500,
   offHoursStart: 1, offHoursEnd: 6, budget: 1000000,
+  qoderRejectedMin: 3,
+  upstreamTtfbMs: 8000, upstreamTtfbRatio: 0.3, upstream5xxRatio: 0.1,
+  upstreamWindowMs: 300000, upstreamMinRequests: 3,
+  rateDriftPct: 15, rateDriftLookbackDays: 0, rateDriftEnabled: 1,
   windowMs: 3600000, silenceMs: 3600000, hysteresis: 2,
 })
+
+/**
+ * 0–1 比例类字段。写死白名单而不是「看 step 是不是小数」：填成 30 的 0.3 会让
+ * 规则**永不触发**且服务端照单全收（errorRate 已有同样的坑，注释在那条 field 上）。
+ * upstreamTtfbRatio / upstream5xxRatio 是新加的同族字段，必须一起进来。
+ */
+const RATIO_KEYS = new Set<string>(['errorRate', 'upstreamTtfbRatio', 'upstream5xxRatio'])
+
+// 「表单里有没有用户未保存的修改」。自动刷新（useAutoRefresh(load)）和
+// 手动刷新都会整包 Object.assign 回填——不拦的话用户改到一半会被静默还原，
+// 再点保存就把还原后的值写回服务端。
+const dirty = ref(false)
+// 程序化回填期间不把 watch 触发的变更算成「用户编辑」
+let applyingConfig = false
+// sync 保证 Object.assign 期间同步跑完 watcher，applyingConfig 一定还是 true
+watch(form, () => { if (!applyingConfig) dirty.value = true }, { deep: true, flush: 'sync' })
+
+function applyConfig(cfg: AlertConfig) {
+  applyingConfig = true
+  Object.assign(form, cfg)
+  dirty.value = false
+  nextTick(() => { applyingConfig = false })
+}
 
 const activeColumns = [
   { title: '级别', key: 'level', width: 80 },
@@ -254,25 +333,50 @@ function ruleLabel(rule: string) {
   return ALERT_RULES.find((r) => r.rule === rule)?.label || rule
 }
 
+const historyColumns = [
+  { title: '动作', key: 'action', width: 90 },
+  { title: '规则', key: 'rule', width: 130 },
+  { title: '对象', key: 'object', width: 170 },
+  { title: '触发', key: 'trigger', width: 70 },
+  { title: '时刻', key: 'at', width: 170 },
+]
+
+/** 动作文案：fired / silence / resolved 是后端三种结局，不是任意字符串 */
+function historyActionText(action: AlertEvent['action']) {
+  return action === 'fired' ? '触发' : action === 'silence' ? '静默未推' : '已恢复'
+}
+function historyActionColor(action: AlertEvent['action']) {
+  return action === 'fired' ? 'red' : action === 'silence' ? 'orange' : 'green'
+}
+
+// 序号判废：自动刷新 tick 与手动「刷新」可能并发，慢的旧响应后到会把
+// 新一次成功的结果/横幅覆盖回旧状态（save/evaluate 之后紧接着刷新也会打架）
+let loadSeq = 0
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const { data } = await alertsApi.get()
-    Object.assign(form, data.config)
+    if (seq !== loadSeq) return // 已有更新的请求发出，这次结果作废
+    // 用户正在编辑时不回填阈值（其余只读状态照常更新）：否则自动刷新会把
+    // 未保存的改动悄悄还原。首次加载 / 无改动时照常同步服务端配置。
+    if (!dirty.value) applyConfig(data.config)
     notifyEnabled.value = data.notify_enabled
     scheduleMinutes.value = data.schedule_minutes
     scheduleActive.value = data.schedule_active
     active.value = data.active || []
+    history.value = data.history || []
     clearQuietError('ops-alerts')
     loadErr.value = ''
     loaded.value = true
   } catch (e: any) {
+    if (seq !== loadSeq) return // 旧请求的慢失败不能盖到新结果上
     // load() 挂在 useAutoRefresh 上：连续失败只弹第一次（10s 档坏接口 =
     // 每分钟 6 条同样的 toast），成功后复位。手动保存/评估的报错不走这里
-    loadErr.value = e?.response?.data?.error || e?.message || '读取告警配置失败'
+    loadErr.value = errText(e, '读取告警配置失败')
     quietError(message.error, 'ops-alerts', loadErr.value)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -283,24 +387,36 @@ function refresh() {
 }
 
 async function save() {
+  if (!isAdmin.value) return
+  if (saving.value) return
+  if (!loaded.value) {
+    // 首次读取失败时 form 还是硬编码默认值；写回会把服务端配置重置成默认
+    message.warning('配置尚未读取成功，不能保存内置默认值——先点右上角「刷新」重试')
+    return
+  }
   saving.value = true
   try {
     const { data } = await alertsApi.saveConfig({ ...form })
-    Object.assign(form, data.config)
+    applyConfig(data.config)
     message.success('已保存（规则在下一轮评估生效）')
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '保存失败')
+    message.error(errText(e, '保存失败'))
   } finally {
     saving.value = false
   }
 }
 
 async function evaluate(withNotify: boolean) {
+  if (!isAdmin.value) return
+  if (evaluating.value) return
   evaluating.value = true
   try {
     const { data } = await alertsApi.evaluate(withNotify)
     lastRun.value = data
     active.value = data.active || []
+    // 作废在途的自动刷新 load：否则它晚到会把评估前的旧 active 覆盖回
+    // 刚评估出的结果（evaluate 不参与 loadSeq，这里主动顶掉）
+    loadSeq++
     if (withNotify) {
       const bad = data.delivered.filter((d) => !d.ok)
       if (!data.delivered.length) message.info('本轮没有需要推送的告警（命中但仍在静默窗内不算）')
@@ -310,20 +426,21 @@ async function evaluate(withNotify: boolean) {
       message.success(`本轮命中 ${data.candidates.length} 条，活跃 ${data.active.length} 条`)
     }
   } catch (e: any) {
-    message.error(e?.response?.data?.error || '评估失败')
+    message.error(errText(e, '评估失败'))
   } finally {
     evaluating.value = false
   }
 }
 
 async function peekMetrics() {
+  if (metricsLoading.value) return
   metricsLoading.value = true
   try {
     // 走管理端路径（有会话），根路径在配了 token 时会 401
-    const res = await client.get(metricsPaths.admin, { responseType: 'text', transformResponse: [(d) => d] })
+    const res = await client.get(metricsPaths.adminRelative, { responseType: 'text', transformResponse: [(d) => d] })
     metricsPreview.value = String(res.data).split('\n').slice(0, 20).join('\n')
   } catch (e: any) {
-    metricsPreview.value = `读取失败：${e?.response?.data?.error || e?.message || '未知原因'}`
+    metricsPreview.value = `读取失败：${errText(e, '未知原因')}`
   } finally {
     metricsLoading.value = false
   }

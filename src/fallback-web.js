@@ -45,6 +45,13 @@
 const { EventEmitter } = require('events');
 const pool = require('./web-pool');
 const accounts = require('./accounts');
+const ratelimit = require('./ratelimit');
+const { parseRetryAfterMs, retryAfterHeader } = require('./retry-after');
+// P17-2：自拼的失败体必须带与 9084 同一份稳定 code（upstreamFailureCode），
+// 否则同一类失败在「上游给了 body」与「上游没给 body」两种情况下 code 有无不一致。
+const { upstreamFailureCode, rateLimitSourceHeaders } = require('./protocol-error');
+// P17-3：2xx 但缺内容载体（空对象）不是空回答，是上游没给——不许当成功转发。
+const upstreamShape = require('./upstream-shape');
 
 // 回落开关。默认开启——它存在的理由（桌面凭证过期）是常态而非例外。
 // 设 0 可关掉，便于排查「是不是回落导致的怪现象」。
@@ -120,14 +127,19 @@ function callWebPool(body, opts = {}) {
   // 回 HTTP 200（Prompt 超长实测就是），错误藏在 body 里——不在首个 chunk
   // 到达时把状态码定下来，处理器会 writeHead(200)，客户端把错误当成功静默
   // 收下（2026-10-30 实测 5MB 请求即触发）。
-  function statusFromBodyError(s) {
+  function statusFromBodyError(s, httpStatus = 0) {
+    if (httpStatus >= 400) return httpStatus;
     try {
       const j = JSON.parse(s);
-      const type = j && j.error && j.error.type;
+      const err = j && j.error;
+      const type = err && err.type;
+      const code = err && (err.code || err.status);
       if (type === 'invalid_request_error') return 400;
       if (type === 'authentication_error') return 401;
       if (type === 'permission_error') return 403;
-      if (type === 'rate_limit_error') return 429;
+      if (type === 'rate_limit_error' || type === 'rate_limit_exceeded'
+        || code === 'rate_limit_exceeded' || code === 'user_rate_limit_exceeded'
+        || code === 'rate_limit' || code === 'rate_limited') return 429;
     } catch (e) { /* 形状不认识，按网关错处理 */ }
     return 502;
   }
@@ -140,9 +152,21 @@ function callWebPool(body, opts = {}) {
   let pushedAny = false;
   let sniffing = false;
   let sniff = '';
+  let httpStatus = 0;
+  let httpRetryAfterMs = 0;
   const SNIFF_CAP = 64 * 1024;
-  const releaseSniff = (code) => {
-    settle(code);
+  // errorHeaders：失败响应的头集合。`source` 只在 429 时出现（issue #35），
+  // 让客户端与日志能区分「上游来的 429」与「本网关闸门挡的 429」。
+  const errorHeaders = (ms = httpRetryAfterMs, source = '') => ({
+    'content-type': 'application/json',
+    ...retryAfterHeader(ms),
+    ...(Number(ms) > 0 ? { 'X-Dumate-Cooldown-Ms': String(Math.round(Number(ms))) } : {}),
+    ...rateLimitSourceHeaders(source),
+  });
+  const releaseSniff = (code, source = '') => {
+    const finalCode = httpStatus >= 400 ? httpStatus : code;
+    if (finalCode >= 400) emitter.headers = errorHeaders(httpRetryAfterMs, source);
+    settle(finalCode);
     pushedAny = true;
     sniffing = false;
     push(sniff);
@@ -152,7 +176,9 @@ function callWebPool(body, opts = {}) {
     if (sniff.length > SNIFF_CAP) return releaseSniff(502);
     try {
       JSON.parse(sniff);
-      releaseSniff(statusFromBodyError(sniff));
+      // 嗅探出的 429 来自上游错误体（HTTP 200 + body rate_limit 码）→ 来源是上游。
+      releaseSniff(statusFromBodyError(sniff, httpStatus),
+        statusFromBodyError(sniff, httpStatus) === 429 ? 'upstream' : '');
     } catch (e) { /* JSON 未完，继续攒 */ }
   };
   const onChunkSniff = (chunk) => {
@@ -167,7 +193,7 @@ function callWebPool(body, opts = {}) {
     }
     const head = String(chunk).trimStart();
     if (head.startsWith('data:') || head.startsWith('event:') || head.startsWith(':') || !head.startsWith('{')) {
-      settle(200);
+      settle(httpStatus >= 400 ? httpStatus : 200);
       pushedAny = true;
       push(chunk);
       return;
@@ -180,20 +206,45 @@ function callWebPool(body, opts = {}) {
   const done = new Promise((resolve) => {
     const finish = (r) => resolve(r);
 
+    const sessionOpts = {
+      ...(opts.sessionKey ? { sessionKey: opts.sessionKey } : {}),
+      ...(opts.clientSessionId ? { clientSessionId: opts.clientSessionId } : {}),
+      // P8-C：Key 的账号白名单下传到池（web-pool 在选号与入口两处判）
+      ...(opts.key ? { key: opts.key } : {}),
+    };
     const run = cloudBody.stream
       ? pool.callStreamWithFailover('/chat/completions', 'POST', body, onChunkSniff, {
         timeout: 600000,
         // 真实模型回调（X-Dumate-Gw-Realmodel）：池子在响应头到达时上报
         ...(opts.onRealModel ? { onRealModel: opts.onRealModel } : {}),
-        // **不在 onStatus 里 settle(200)**：云端网关对部分错误回 HTTP 200 +
-        // body 内错误体，响应头先于 body 到达——在这里 settle 会把状态码
-        // 定格成 200，等首块嗅探发现错误体时已经改不了（处理器早已
-        // writeHead）。状态码统一由首块嗅探定：正常 SSE 首帧毫秒级到达，
-        // 代价只是 ready 晚解析一个首块的时间。
+        ...sessionOpts,
+        onStatus: (code, headers) => {
+          httpStatus = Number(code) || 0;
+          if (headers) {
+            const ms = parseRetryAfterMs(headers);
+            if (ms > 0) httpRetryAfterMs = ms;
+            // P33：上游限流余量（x-ratelimit-*，只在流式响应出现）原样上报。
+            // 只在这里（流式响应头到达）采集——P31 实测非流式一个都不带，
+            // 「非流式不产生这四个字段」由采集点位置保证。有则回调、无则不回调，
+            // 调用方据此决定写不写埋点；本模块不读这些值，更不据此改变任何行为。
+            if (typeof opts.onRateLimit === 'function') {
+              const rl = ratelimit.pick(headers);
+              if (rl) {
+                try { opts.onRateLimit(rl); } catch (e) { /* 观测失败不影响转发 */ }
+              }
+            }
+          }
+          // **不能在这里 settle**：单个账号的 429/4xx 只是这次尝试失败，
+          // callStreamWithFailover 还会换下一个账号；提前定状态码会让
+          // 后续成功尝试的 200 写不进去（ready 已经按 429 交给处理器）。
+          // 状态码等首块嗅探（成功/200 body 错误）或最终结果 !r.ok 时再定。
+          // HTTP 200 body 内含错误体同理——响应头先于 body 到达。
+        },
       })
       : pool.callWithFailover('/chat/completions', 'POST', body, {
         timeout: 600000,
         ...(opts.onRealModel ? { onRealModel: opts.onRealModel } : {}),
+        ...sessionOpts,
       });
 
     Promise.resolve(run).then((r) => {
@@ -230,21 +281,77 @@ function callWebPool(body, opts = {}) {
         // 直接拼接——非法 JSON，客户端解析必炸（2026-10-30 实测 5MB 超长
         // Prompt 请求返回 `{"error":...}{"error":...}` 即此因）。
         settle(r.status || 502);
-        emitter.headers = { 'content-type': 'application/json' };
+        const retryMs = Number(r.retryAfterMs) > 0 ? Number(r.retryAfterMs) : httpRetryAfterMs;
+        // 429 的来源（issue #35）：池的 failoverSummary 已区分「全池软冷却短路
+        // （本次没出网，网关挡的）」与「所有尝试都吃上游 429」。透传给头与体。
+        const rls = (emitter.statusCode === 429 && r.rateLimitSource) ? r.rateLimitSource : '';
+        emitter.headers = errorHeaders(retryMs, rls);
+        if (cloudBody.stream && pushedAny && r.idleTimeout) {
+          // 已开始转发但上游随后空闲超时：交给翻译器/处理器自己的错误收尾，
+          // 不能伪造正常 end（Responses/Anthropic 会以为回合正常完成）。
+          const err = Object.assign(
+            new Error(r.error || '上游流式响应超时（长时间无正文）'),
+            { statusCode: r.status || 504, code: 'sse_idle_timeout' },
+          );
+          if (emitter.listenerCount('error') > 0) emitter.emit('error', err);
+          else end();
+          return finish({ ok: false, status: emitter.statusCode, error: r.error, json: r.json });
+        }
         if (!cloudBody.stream || !pushedAny) {
           // 非流式（或还没推过任何字节）：有上游错误体就**原样透传**——
           // 里面的 message（如「Prompt 超长」）才是真实原因；包一层
           // 'web fallback failed' 会把原因抹掉。
-          const upstreamErr = r.raw && r.json && r.json.error;
+          const upstreamErr = r.json && r.json.error;
+          // P17-2：**没有上游错误体**时是网关注自拼的体（不是透传），必须带上稳定
+          // code，否则 9080 回 upstream_error 的空缺、9084 有——同一类失败两样。
+          // 有上游错误体时仍然逐字节透传（P13-2 口径，code 空缺本身是对的）。
+          const synthCode = upstreamFailureCode(emitter.statusCode);
           push(upstreamErr
-            ? r.raw
-            : JSON.stringify({ error: { message: r.error || 'web fallback failed', type: 'api_error' } }));
+            ? (r.raw || JSON.stringify(r.json))
+            : JSON.stringify({
+              error: {
+                message: r.error || 'web fallback failed',
+                type: synthCode === 'rate_limit_exceeded' ? 'rate_limit_error' : 'api_error',
+                code: synthCode,
+                // 429 且来源明确时带 source（issue #35）；透传上游体时不注入，
+                // 来源由响应头表达，体保持逐字节透传。
+                ...(rls ? { source: rls } : {}),
+              },
+            }));
         }
         end();
         return finish({ ok: false, status: emitter.statusCode, error: r.error, json: r.json });
       }
 
       if (!cloudBody.stream) {
+        // P17-2：**HTTP 200 但不是 JSON**（HTML 拦截页 / 空体 / 截断 JSON）不得当成功。
+        // 池的 ok 只判 2xx（json 解析失败时 json=null、raw=原文），旧代码把 raw 直接推给
+        // 下游，OpenAI 直通路径不再解析 → 客户端收到「200 + HTML」，而 9084 同场景回
+        // 502 upstream_error（P15-3 已修）。两端口必须一致。
+        if (!r.json) {
+          settle(502);
+          emitter.headers = errorHeaders();
+          push(JSON.stringify({
+            error: { message: 'Upstream returned invalid JSON', type: 'api_error', code: 'upstream_error' },
+          }));
+          end();
+          return finish({ ok: false, status: 502, error: 'Upstream returned invalid JSON' });
+        }
+        // P17-3：2xx + 合法 JSON 但**没有内容载体**（空对象 / 只有 id+usage / 上游换字段名）
+        // ——「上游一个字都没给」不许当成功空回答转发。
+        if (!upstreamShape.usable(r.json)) {
+          settle(502);
+          emitter.headers = errorHeaders();
+          push(JSON.stringify({
+            error: {
+              message: upstreamShape.MISSING_FIELDS_MESSAGE,
+              type: 'api_error',
+              code: 'upstream_error',
+            },
+          }));
+          end();
+          return finish({ ok: false, status: 502, error: upstreamShape.MISSING_FIELDS_MESSAGE });
+        }
         // 非流式：一次性把完整 JSON 交给下游（它的分支就是累加后解析）
         settle(200);
         push(r.raw || JSON.stringify(r.json || {}));
@@ -252,17 +359,36 @@ function callWebPool(body, opts = {}) {
         return finish({ ok: true, status: 200, json: r.json, account: r.account });
       }
 
-      // 流式：chunk 已在 onChunk 里推过，这里只收尾
+      // 流式：chunk 已在 onChunk 里推过，这里只收尾。
+      // P20-3：**一字节正文都没推过的「成功」不是成功**。web-pool 在上游回
+      // 「HTTP 200 + 0 字节」（Content-Length: 0 / 中间层清空 / 200 空信封）时会正常
+      // end：text 空、held 空 → 一次 onChunk 都没有 → finish({ ok: true, status: 200 })。
+      // 非流式分支 P17-2 / P17-3 早把这一类判成 502，流式这里只有一句 settle(200)，
+      // 于是同一个失败在流式是「200 + 0 字节」——客户端看到「模型什么都没说」，埋点
+      // 却记一条成功。口径与非流式统一：502 + 稳定 code upstream_error。
+      if (!pushedAny) {
+        settle(502);
+        emitter.headers = errorHeaders();
+        push(JSON.stringify({
+          error: {
+            message: upstreamShape.MISSING_FIELDS_MESSAGE,
+            type: 'api_error',
+            code: 'upstream_error',
+          },
+        }));
+        end();
+        return finish({ ok: false, status: 502, error: upstreamShape.MISSING_FIELDS_MESSAGE });
+      }
       settle(200);
       end();
       return finish({ ok: true, status: 200, account: r.account });
     }).catch((e) => {
-      if (sniff) releaseSniff(502);
+      if (sniff) releaseSniff(httpStatus >= 400 ? httpStatus : 502);
       settle(502);
-      emitter.headers = { 'content-type': 'application/json' };
+      emitter.headers = errorHeaders();
       // 已推过字节（半截流）再补错误体就是非法拼接，同 !r.ok 分支
       if (!pushedAny) {
-        push(JSON.stringify({ error: { message: e.message, type: 'api_error' } }));
+        push(JSON.stringify({ error: { message: e.message, type: 'api_error', code: 'upstream_error' } }));
       }
       end();
       finish({ ok: false, status: 502, error: e.message });

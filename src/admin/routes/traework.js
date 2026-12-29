@@ -52,11 +52,12 @@ async function exchangeFromBroker(url, session) {
   return r;
 }
 const degrade = require('../../traework/degrade');
+const { safeDecode } = require('../qs');
 
 // 区域过滤（2026-11-03 页面按区域整体切换）：'cn' / 'intl'。账号列表按
 // 区域出——国内/国际是两个独立视图，不是一页里混排打标签
 function regionFilter(rows, url) {
-  const raw = decodeURIComponent(((url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+  const raw = safeDecode(((url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
   if (raw !== 'cn' && raw !== 'intl') return { region: '', rows };
   return { region: raw, rows: rows.filter((r) => (r.region || 'cn') === raw) };
 }
@@ -126,14 +127,19 @@ const routes = [
         // 明确告诉前端这条通道的结构：可增删，与千问的 single 模式不同
         mode: 'multi',
         modeNote: 'TRAE Work 的凭证由本项目自行 OAuth 换取并保存，可多账号并存、可增删。国内（trae.cn）与国际（trae.ai）账号不通用。',
-        // 侧栏角标（调研 P1-10）：跨页汇总，不用逐页点开才知道有几个号要处理
-        alerts: {
-          needRelogin: all.filter((a) => a.refreshExpiresAt && Date.now() >= a.refreshExpiresAt).length,
-          exhausted: all.filter((a) => a.credits != null && a.credits <= 0).length,
-          modelPaused: all.filter((a) => a.modelEnabled === false).length,
-          disabled: all.filter((a) => a.enabled === false).length,
-          creditsUnknown: all.filter((a) => a.credits == null).length,
-        },
+        // 侧栏角标（调研 P1-10）：跨页汇总，不用逐页点开才知道有几个号要处理。
+        // 区域视图下必须按 rows 算——否则国内/国际切换后角标完全相同，
+        // 看起来「切了区域但问题号没变」
+        alerts: (() => {
+          const scope = region ? rows : all;
+          return {
+            needRelogin: scope.filter((a) => a.refreshExpiresAt && Date.now() >= a.refreshExpiresAt).length,
+            exhausted: scope.filter((a) => a.credits != null && a.credits <= 0).length,
+            modelPaused: scope.filter((a) => a.modelEnabled === false).length,
+            disabled: scope.filter((a) => a.enabled === false).length,
+            creditsUnknown: scope.filter((a) => a.credits == null).length,
+          };
+        })(),
         rows,
       });
     },
@@ -148,12 +154,12 @@ const routes = [
       const onlyVisible = /[?&]visible=1/.test(req.url || '');
       const force = /[?&]refresh=1/.test(req.url || '');
       // 区域（2026-11-03 国际版）：cn（缺省）/ intl——两区模型表不同，分开看
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'intl' : 'cn';
       // 账号级取数（2026-11-16 P0-1）：模型表里倍率/档位/max_mode/multimodal 都按
       // 账号下发。不传 accountId 时沿用「该区最新一份」，并在响应里把作用域写出来
       // ——「这张表是谁取的」必须可回答，否则能力判断错了又查不出来。
-      const accountId = decodeURIComponent(((req.url.match(/[?&]accountId=([^&]*)/) || [])[1] || ''));
+      const accountId = safeDecode(((req.url.match(/[?&]accountId=([^&]*)/) || [])[1] || ''));
       let out = { ok: false, error: '', models: [], fetchedAt: 0 };
       try {
         out = await models.fetchModels({ force, region, accountId });
@@ -218,56 +224,76 @@ const routes = [
       // 返回的行，不缩窄快照的写入范围（否则国内视图会把国际账号的临期
       // 条目忘干净，反之亦然）
       const { region } = regionFilter([], req.url || '');
-      const rows = [];
-      for (const raw of authStore.findUsable()) {
-        // 额度/签到状态接口直接用账号里存的 accessToken——先续期一次，
-        // 否则 token 过期后本页恒报 "not able to authenticate"（与 /checkin 同根因）
-        const a = await checkin.withFreshToken(raw);
-        const st = await checkin.status(a);
-        const u = await checkin.usage(a);
-        // 付费状态 / 套餐身份 / 活动资格（2026-10-31）。**失败不阻断这一行**：
-        // 拿不到就如实 null，界面显示「—」而不是编一个 Free。
-        const ps = await checkin.payStatus(a).catch(() => ({ ok: false }));
-        rows.push({
-          id: a.id,
-          nickname: a.nickname || '',
-          uid: a.uid || '',
-          region: a.region === 'intl' ? 'intl' : 'cn',
-          credits: a.credits == null ? null : a.credits,
-          checkedIn: st.ok ? st.checkedIn : null,
-          // 额度接口的实时值。remain/limit 取不到时给 null——
-          // 补 0 会被读成「额度用完了」，而真相是没解析到
-          remain: u.ok ? u.remain : null,
-          limit: u.ok ? u.limit : null,
-          consumed: u.ok ? u.consumed : null,
-          // 签到可得的额度（不是余额），来自 status 接口
-          checkinCredits: st.ok ? st.credits : null,
-          checkinExtra: st.ok ? st.extraCredits : null,
-          // 套餐档位与能力位（pay_status）。null = 上游没给/查询失败
-          payIdentity: ps.ok ? ps.payIdentity : null,
-          isFreshman: ps.ok ? ps.isFreshman : null,
-          capabilities: ps.ok ? ps.capabilities : null,
-          // 活动资格表（只透出 eligible/grantable 的，其余是噪音）。
-          // 实测 send_message_reward 带 general_credits=500 且 eligible=true。
-          claimableActivities: ps.ok
-            ? (ps.activities || []).filter((x) => x.eligible === true || x.grantable === true)
-            : [],
-          lastCheckin: a.lastCheckin || null,
-          // 额度包明细（含各自到期时间）。仪表盘据此回答「哪些积分快过期了」
-          // ——签到奖励是一批批到期的，只给总额答不出这个问题。
-          packs: u.ok ? (u.packs || []) : [],
-          // usage（额度包）查询是否成功。status 成功但 usage 失败时 error
-          // 是空的，FEFO 快照要单独识别这种「拿不到包明细」的行
-          packsKnown: u.ok,
-          // 国际版订阅形态（Free plan 等）：额度是请求数限额，积分口径的
-          // remain/limit 恒 null——界面据此显示「按请求数计」而不是 0
-          intlPlan: u.ok ? (u.intlPlan || null) : null,
-          // error 只表示「这次状态查询失败」。国际版没有签到接口（status
-          // 必失败），但 usage 能查到时这不算行级错误——不然国际账号的
-          // 卡片永远挂着一块「查询失败」，把「额度已查到」这个事实盖掉
-          error: st.ok ? '' : (u.ok ? '' : st.error),
+      // 并发闸 + 每条超时 + 整体 30s 截止（审计 2026-12-28，#58/#62）：原先
+      // 串行遍历全账号、单账号抛错会整页 500、单条上游挂起则整页无限期转圈。
+      const { mapLimit, deadline } = require('./bulk');
+      const dl = deadline(30000);
+      const baseErrorRow = (raw, err) => ({
+        id: raw.id,
+        nickname: raw.nickname || '',
+        uid: raw.uid || '',
+        region: raw.region === 'intl' ? 'intl' : 'cn',
+        credits: raw.credits == null ? null : raw.credits,
+        checkedIn: null, remain: null, limit: null, consumed: null,
+        checkinCredits: null, checkinExtra: null,
+        payIdentity: null, isFreshman: null, capabilities: null, claimableActivities: [],
+        lastCheckin: raw.lastCheckin || null,
+        packs: [], packsKnown: false, intlPlan: null,
+        error: err,
+      });
+      const rows = await mapLimit(authStore.findUsable(), 4, async (raw) => {
+        const r = await dl.bounded(async () => {
+          // 额度/签到状态接口直接用账号里存的 accessToken——先续期一次，
+          // 否则 token 过期后本页恒报 "not able to authenticate"（与 /checkin 同根因）
+          const a = await checkin.withFreshToken(raw);
+          const st = await checkin.status(a);
+          const u = await checkin.usage(a);
+          // 付费状态 / 套餐身份 / 活动资格（2026-10-31）。**失败不阻断这一行**：
+          // 拿不到就如实 null，界面显示「—」而不是编一个 Free。
+          const ps = await checkin.payStatus(a).catch(() => ({ ok: false }));
+          return {
+            id: a.id,
+            nickname: a.nickname || '',
+            uid: a.uid || '',
+            region: a.region === 'intl' ? 'intl' : 'cn',
+            credits: a.credits == null ? null : a.credits,
+            checkedIn: st.ok ? st.checkedIn : null,
+            // 额度接口的实时值。remain/limit 取不到时给 null——
+            // 补 0 会被读成「额度用完了」，而真相是没解析到
+            remain: u.ok ? u.remain : null,
+            limit: u.ok ? u.limit : null,
+            consumed: u.ok ? u.consumed : null,
+            // 签到可得的额度（不是余额），来自 status 接口
+            checkinCredits: st.ok ? st.credits : null,
+            checkinExtra: st.ok ? st.extraCredits : null,
+            // 套餐档位与能力位（pay_status）。null = 上游没给/查询失败
+            payIdentity: ps.ok ? ps.payIdentity : null,
+            isFreshman: ps.ok ? ps.isFreshman : null,
+            capabilities: ps.ok ? ps.capabilities : null,
+            // 活动资格表（只透出 eligible/grantable 的，其余是噪音）。
+            // 实测 send_message_reward 带 general_credits=500 且 eligible=true。
+            claimableActivities: ps.ok
+              ? (ps.activities || []).filter((x) => x.eligible === true || x.grantable === true)
+              : [],
+            lastCheckin: a.lastCheckin || null,
+            // 额度包明细（含各自到期时间）。仪表盘据此回答「哪些积分快过期了」
+            // ——签到奖励是一批批到期的，只给总额答不出这个问题。
+            packs: u.ok ? (u.packs || []) : [],
+            // usage（额度包）查询是否成功。status 成功但 usage 失败时 error
+            // 是空的，FEFO 快照要单独识别这种「拿不到包明细」的行
+            packsKnown: u.ok,
+            // 国际版订阅形态（Free plan 等）：额度是请求数限额，积分口径的
+            // remain/limit 恒 null——界面据此显示「按请求数计」而不是 0
+            intlPlan: u.ok ? (u.intlPlan || null) : null,
+            // error 只表示「这次状态查询失败」。国际版没有签到接口（status
+            // 必失败），但 usage 能查到时这不算行级错误——不然国际账号的
+            // 卡片永远挂着一块「查询失败」，把「额度已查到」这个事实盖掉
+            error: st.ok ? '' : (u.ok ? '' : st.error),
+          };
         });
-      }
+        if (r.ok) return r.value;
+        return baseErrorRow(raw, r.timedOut ? '查询超时' : ((r.error && r.error.message) || '查询失败'));
+      });
       // 顶部指标卡用。**在这里算而不是 /dashboard**：到期数据要打上游才有，
       // 而 /dashboard 刻意不打（见它的注释），所以汇总跟着 /credits 走。
       const nowMs = Date.now();
@@ -418,7 +444,7 @@ const routes = [
       const days = Math.min(90, Math.max(1,
         parseInt((req.url.match(/[?&]days=(\d+)/) || [])[1] || '14', 10) || 14));
       // 区域过滤（2026-11-03）：国内/国际视图各自的趋势曲线
-      const raw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const raw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = raw === 'cn' || raw === 'intl' ? raw : '';
       return sendJSON(res, 200, { days, region: region || undefined, rows: credits.dailyUsage(days, region) });
     },
@@ -431,7 +457,7 @@ const routes = [
       const limit = Math.min(1000, Math.max(1,
         parseInt((req.url.match(/[?&]limit=(\d+)/) || [])[1] || '100', 10) || 100));
       // 区域过滤（2026-11-03）：行自带 region（creditRecords 已按账号回查）
-      const raw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const raw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = raw === 'cn' || raw === 'intl' ? raw : '';
       let rows = credits.creditRecords(limit);
       // 「国内」视图包含 region 缺失的历史行（国际版上线前只有国内账号）；
@@ -467,11 +493,11 @@ const routes = [
     method: 'GET',
     path: '/billing-check',
     handler: async ({ req, res }) => {
-      const model = decodeURIComponent(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || ''))
+      const model = safeDecode(((req.url.match(/[?&]model=([^&]*)/) || [])[1] || ''))
         .replace(/^traework\//, '').trim();
       if (!model) return sendJSON(res, 400, { ok: false, error: '缺 model 参数（如 ?model=glm-5.2）' });
       // 区域（2026-11-03 国际版）：intl 时选号与标称倍率都按国际模型表走
-      const regionRaw = decodeURIComponent(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
+      const regionRaw = safeDecode(((req.url.match(/[?&]region=([^&]*)/) || [])[1] || '')).toLowerCase();
       const region = regionRaw === 'intl' ? 'intl' : '';
       const billing = require('../../traework/billing');
 
@@ -488,13 +514,18 @@ const routes = [
 
       // 快照所有可用账号：选号交给池，探针事先不知道会用哪个号。
       // 取不到 consumed 的账号不进 map——后面按缺失跳过，不补 0。
+      // 并发快照（审计 2026-12-28，#62）：账号多时串行快照会把探针拖到十几秒
       const snapshot = async () => {
         const consumed = new Map();
-        for (const raw of usable) {
-          const a = await checkin.withFreshToken(raw);
-          const u = await checkin.usage(a);
-          if (u.ok && u.consumed != null) consumed.set(String(a.id), u.consumed);
-        }
+        const { mapLimit } = require('./bulk');
+        const rows = await mapLimit(usable, 4, async (raw) => {
+          try {
+            const a = await checkin.withFreshToken(raw);
+            const u = await checkin.usage(a);
+            return (u.ok && u.consumed != null) ? [String(a.id), u.consumed] : null;
+          } catch (e) { return null; }
+        });
+        for (const pair of rows) if (pair) consumed.set(pair[0], pair[1]);
         return consumed;
       };
 
@@ -594,13 +625,23 @@ const routes = [
     path: '/checkin',
     handler: async ({ res, body }) => {
       const id = body && body.id;
-      const list = id ? [authStore.get(id)].filter(Boolean) : authStore.findUsable();
+      // 批量签到按区域：国内/国际两套账号不通用，不能跨区签
+      const regionRaw = String((body && body.region) || '').toLowerCase();
+      const region = regionRaw === 'cn' || regionRaw === 'intl' ? regionRaw : '';
+      const { regionOfAccount } = require('../../account-region');
+      const list = id
+        ? [authStore.get(id)].filter(Boolean)
+        : authStore.findUsable().filter((a) => !region || regionOfAccount('traework', a) === region);
       if (!list.length) return sendJSON(res, 200, { ok: false, error: '没有可用账号' });
-      const out = [];
-      for (const a of list) {
-        const r = await checkin.checkinAndSave(a, authStore);
-        out.push({ id: a.id, nickname: a.nickname || a.uid || '', ...r });
-      }
+      // 并发闸 + 逐条兜底（审计 2026-12-28，#59/#62）：原先串行、单条抛错会中断
+      // 整批。现在每号独立 try/catch，失败行如实带 error，其余照签。
+      const { mapLimit, deadline } = require('./bulk');
+      const dl = deadline(60000);
+      const out = await mapLimit(list, 4, async (a) => {
+        const r = await dl.bounded(() => checkin.checkinAndSave(a, authStore));
+        if (r.ok) return { id: a.id, nickname: a.nickname || a.uid || '', ...r.value };
+        return { id: a.id, nickname: a.nickname || a.uid || '', ok: false, error: r.timedOut ? '签到超时' : ((r.error && r.error.message) || '签到失败') };
+      });
       // 审计（Q4）：签到是真实获取积分的动作，成败都留痕
       const okCount = out.filter((r) => r.ok).length;
       try { require('../auth').audit('admin', 'traework_checkin', id || 'all', `${okCount}/${out.length}`); } catch (e) { /* 审计失败不影响结果 */ }
@@ -696,13 +737,20 @@ const routes = [
       if (!parsed.refreshToken) {
         return sendJSON(res, 400, { error: '回调里没有 refreshToken，检查是否粘了完整地址' });
       }
+      // host 白名单（审计 2026-12-28，admin-verified #54）：回调自带 host 会被
+      // 当作换票目标、往里 POST refreshToken——域外主机直接 400，不回退猜测。
+      // exchangeAndSave 内部还有一道同样的校验（纵深防御）。
+      const cleanHost = require('../../traework/constants').sanitizeOAuthHost(parsed.host);
+      if (cleanHost === null) {
+        return sendJSON(res, 400, { error: '回调 host 不在允许的 TRAE 域白名单内，请检查粘贴的回调地址' });
+      }
       const r = await login.exchangeAndSave({
         refreshToken: parsed.refreshToken,
         deviceId, machineId,
         uid: parsed.uid, nickname: parsed.nickname,
         // 回调自带的账号域主机（国际版实测 api-sg-central.trae.ai，按账号
         // 落点给）——换票与后续续期都必须打它，不能猜
-        host: parsed.host,
+        host: cleanHost,
         // 区域与 /login/url 同源：回调本身不携带区域信息，必须由调用方显式给
         region: (body && body.region === 'intl') ? 'intl' : 'cn',
       });
@@ -768,7 +816,7 @@ const routes = [
     method: 'GET',
     path: '/login/status',
     handler: async ({ res, req }) => {
-      const sid = decodeURIComponent(((req.url.match(/[?&]sessionId=([^&]*)/) || [])[1] || ''));
+      const sid = safeDecode(((req.url.match(/[?&]sessionId=([^&]*)/) || [])[1] || ''));
       if (!sid) return sendJSON(res, 400, { error: '缺少 sessionId' });
       return sendJSON(res, 200, loginBroker.status(sid));
     },
@@ -820,7 +868,16 @@ const routes = [
       const ids = Array.isArray(body && body.ids) ? body.ids.map(Number).filter(Number.isFinite) : [];
       let rows = [];
       try { rows = checkinLedger.rowsInRange({ channel: 'traework' }); } catch (e) { rows = []; }
-      const p = makeup.plan({ accounts: authStore.list(), rows, ids });
+      // 补签按区域视图：国际版没有签到接口，国内视图点补签时不能把 intl
+      // 账号一起算进来（会出现「待补 N 个」但名单里全是看不见的国际号）。
+      const regionRaw = String((body && body.region) || '').toLowerCase();
+      const region = regionRaw === 'cn' || regionRaw === 'intl' ? regionRaw : '';
+      const { regionOfAccount } = require('../../account-region');
+      const accts = authStore.list().filter((a) => !region || regionOfAccount('traework', a) === region);
+      // 点名补签的 ids 也只收当前区域内的账号（防旧弹窗/手搓请求跨区）
+      const allow = new Set(accts.map((a) => a.id));
+      const scopedIds = ids.filter((id) => allow.has(id));
+      const p = makeup.plan({ accounts: accts, rows, ids: scopedIds });
       if (dryRun || !p.due.length) {
         return sendJSON(res, 200, { ok: true, dryRun, ...p, ran: [] });
       }
